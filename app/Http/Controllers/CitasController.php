@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Flows\Atenciones\AgendaMedica;
 use App\Flows\Atenciones\ProfesionalesCompartidos;
 use App\Flows\Autenticacion\AccesoCompartido;
 use Illuminate\Database\Query\Builder;
@@ -34,18 +35,26 @@ class CitasController extends Controller
         return response()->json($consulta->orderBy('citas.fecha')->orderBy('citas.hora')->get()->map(fn ($cita) => $this->presentar($cita)));
     }
 
-    public function store(Request $request): JsonResponse
+    public function store(Request $request, AgendaMedica $agenda): JsonResponse
     {
         $datos = $request->validate([
             'paciente_id' => ['required', 'uuid', 'exists:pacientes,id'],
             'profesional_id' => ['sometimes', 'nullable', 'uuid'],
             'servicio_id' => ['sometimes', 'nullable', 'integer', 'min:1'],
             'doctor' => ['required', 'string', 'max:180'], 'especialidad' => ['required', 'string', 'max:120'],
-            'consultorio' => ['required', 'string', 'max:100'], 'fecha' => ['required', 'date_format:Y-m-d'],
+            'consultorio' => ['sometimes', 'string', 'max:150'], 'fecha' => ['required', 'date_format:Y-m-d'],
+            'sucursal_id' => ['sometimes', 'nullable', 'integer', 'min:1'],
+            'consultorio_id' => ['sometimes', 'nullable', 'integer', 'min:1'],
             'hora' => ['required', 'date_format:H:i'], 'estado' => ['required', Rule::in(['por_confirmar', 'confirmada'])],
             'tipo' => ['sometimes', Rule::in(['consulta', 'reconsulta'])],
             'cita_origen_id' => ['required_if:tipo,reconsulta', 'nullable', 'integer', 'exists:citas,id'],
         ]);
+        if (Carbon::parse($datos['fecha'].' '.$datos['hora'], 'America/La_Paz')->lessThanOrEqualTo(now('America/La_Paz'))) {
+            throw ValidationException::withMessages(['hora' => 'Selecciona una fecha y hora futura.']);
+        }
+        $profesional = $agenda->resolver($datos['profesional_id'] ?? null, $datos['doctor']);
+        $datos['profesional_id'] = $profesional->id;
+        $datos['doctor'] = trim($profesional->nombres.' '.$profesional->apellidos);
         if (($datos['tipo'] ?? 'consulta') === 'reconsulta') {
             $origen = DB::table('citas')->where('id', $datos['cita_origen_id'])->first();
             if (! $origen || $origen->paciente_id !== $datos['paciente_id'] || $origen->estado === 'cancelada'
@@ -65,14 +74,42 @@ class CitasController extends Controller
                 throw ValidationException::withMessages(['servicio_id' => 'Selecciona un servicio activo del catálogo contable.']);
             }
         }
-        if (! empty($datos['profesional_id'])) {
-            $profesional = app(ProfesionalesCompartidos::class)->buscar($datos['profesional_id'], 'Médico/a');
-            $datos['doctor'] = trim($profesional->nombres.' '.$profesional->apellidos);
-        }
         try {
-            $id = DB::table('citas')->insertGetId([...$datos,
-                'reserva_horario' => $datos['consultorio'].'|'.$datos['fecha'].'|'.$datos['hora'],
-                'created_at' => now(), 'updated_at' => now()]);
+            $id = DB::transaction(function () use ($datos, $agenda): int {
+                $nombre = mb_strtolower(trim($datos['doctor']));
+                $horario = $agenda->validar($datos);
+                $datos['sucursal_id'] = $horario['sucursal_id'];
+                $datos['consultorio_id'] = $horario['consultorio_id'];
+                $datos['consultorio'] = $horario['consultorio'];
+                if (DB::connection()->getDriverName() === 'pgsql') {
+                    DB::select('SELECT pg_advisory_xact_lock(hashtext(?))', ['cita:'.$nombre.'|'.$datos['fecha'].'|'.$datos['hora']]);
+                    DB::select('SELECT pg_advisory_xact_lock(hashtext(?))', ['sala:'.$datos['consultorio_id'].'|'.$datos['fecha'].'|'.$datos['hora']]);
+                }
+                if (Carbon::parse($datos['fecha'].' '.$datos['hora'], 'America/La_Paz')->lessThanOrEqualTo(now('America/La_Paz'))) {
+                    throw ValidationException::withMessages(['hora' => 'Selecciona una fecha y hora futura.']);
+                }
+                $ocupada = DB::table('citas')->whereDate('fecha', $datos['fecha'])->whereTime('hora', $datos['hora'].':00')
+                    ->where('estado', '!=', 'cancelada')->where(function (Builder $consulta) use ($datos, $nombre): void {
+                        if (! empty($datos['profesional_id'])) {
+                            $consulta->where('profesional_id', $datos['profesional_id'])
+                                ->orWhere(fn (Builder $anterior) => $anterior->whereNull('profesional_id')->whereRaw('LOWER(TRIM(doctor)) = ?', [$nombre]));
+                        } else {
+                            $consulta->whereRaw('LOWER(TRIM(doctor)) = ?', [$nombre]);
+                        }
+                    })->exists();
+                if ($ocupada) {
+                    throw ValidationException::withMessages(['hora' => 'El médico ya tiene una cita en ese horario. Selecciona otra hora.']);
+                }
+                $salaOcupada = DB::table('citas')->whereDate('fecha', $datos['fecha'])->whereTime('hora', $datos['hora'].':00')->where('estado', '!=', 'cancelada')
+                    ->where(fn (Builder $q) => $q->where('consultorio_id', $datos['consultorio_id'])->orWhere(fn (Builder $anterior) => $anterior->whereNull('consultorio_id')->whereRaw('LOWER(TRIM(consultorio)) = ?', [mb_strtolower($datos['consultorio'])])))->exists();
+                if ($salaOcupada) {
+                    throw ValidationException::withMessages(['hora' => 'El consultorio ya tiene una cita en ese horario.']);
+                }
+
+                return DB::table('citas')->insertGetId([...$datos,
+                    'reserva_horario' => 'sala:'.$datos['consultorio_id'].'|'.$datos['fecha'].'|'.$datos['hora'],
+                    'created_at' => now(), 'updated_at' => now()]);
+            });
         } catch (UniqueConstraintViolationException) {
             throw ValidationException::withMessages(['hora' => 'El consultorio ya tiene una cita en ese horario.']);
         }
@@ -108,6 +145,7 @@ class CitasController extends Controller
         return ['id' => (string) $cita->id, 'pacienteId' => $cita->paciente_id,
             'profesionalId' => $cita->profesional_id,
             'servicioId' => $cita->servicio_id,
+            'sucursalId' => $cita->sucursal_id, 'consultorioId' => $cita->consultorio_id,
             'tipo' => $cita->tipo, 'citaOrigenId' => $cita->cita_origen_id, 'atencionFinalizadaEn' => $cita->atencion_finalizada_en,
             'atencionIniciadaEn' => $cita->atencion_iniciada_en,
             'paciente' => trim($cita->nombres.' '.$cita->apellido_paterno.' '.$cita->apellido_materno),

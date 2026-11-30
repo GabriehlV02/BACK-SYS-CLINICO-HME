@@ -125,6 +125,15 @@ class AtencionConsultaController extends Controller
             $actual = DB::table('atenciones_consulta')->where('cita_id', $cita)->first();
             abort_if(($actual ? (int) $actual->version : null) !== ($datos['version'] === null ? null : (int) $datos['version']), 409, 'La atención cambió. Vuelve a cargarla antes de guardar.');
             abort_if($actual?->finalizada_en, 409, 'La atención ya está finalizada.');
+            $contenidoAnterior = $actual ? json_decode($actual->contenido, true, 512, JSON_THROW_ON_ERROR) : [];
+            $datos['contenido']['documentos'] = array_replace(
+                $contenidoAnterior['documentos'] ?? [],
+                $datos['contenido']['documentos'] ?? [],
+            );
+            if (! array_key_exists('antecedentesEstructurados', $datos['contenido']) && isset($contenidoAnterior['antecedentesEstructurados'])) {
+                $datos['contenido']['antecedentesEstructurados'] = $contenidoAnterior['antecedentesEstructurados'];
+            }
+            abort_if(strlen(json_encode($datos['contenido'], JSON_THROW_ON_ERROR)) > 1048576, 422, 'La atención excede el tamaño permitido.');
             $campos = ['contenido' => json_encode($datos['contenido'], JSON_THROW_ON_ERROR), 'registrado_por' => $request->user()->id, 'version' => ($actual?->version ?? 0) + 1, 'finalizada_en' => $datos['finalizar'] ? now() : null, 'updated_at' => now()];
             if ($actual) {
                 DB::table('atenciones_consulta')->where('id', $actual->id)->update($campos);

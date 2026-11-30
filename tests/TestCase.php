@@ -7,6 +7,7 @@ use Illuminate\Foundation\Testing\RefreshDatabaseState;
 use Illuminate\Foundation\Testing\TestCase as BaseTestCase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Str;
 
 abstract class TestCase extends BaseTestCase
 {
@@ -54,6 +55,67 @@ abstract class TestCase extends BaseTestCase
         $db->statement('CREATE SCHEMA "'.$esquema.'"');
         $db->statement('SET LOCAL search_path TO "'.$esquema.'"');
         $this->beforeApplicationDestroyed(fn () => DB::purge('usuarios'));
+    }
+
+    protected function prepararAgendaDePrueba(string $nombres = 'Profesional', string $apellidos = 'prueba', ?string $id = null): string
+    {
+        $schema = Schema::connection('usuarios');
+        if (! $schema->hasTable('profesionales')) {
+            $schema->create('profesionales', function (Blueprint $t): void {
+                $t->uuid('id')->primary();
+                $t->uuid('usuario_id')->nullable();
+                $t->string('nombres');
+                $t->string('apellidos');
+                $t->string('tipo');
+                $t->text('especialidades');
+                $t->string('rol');
+                $t->string('matricula');
+                $t->boolean('activo');
+            });
+        }
+        if (! $schema->hasTable('sucursales_inventario')) {
+            $schema->create('sucursales_inventario', function (Blueprint $t): void {
+                $t->id();
+                $t->string('nombre');
+                $t->boolean('activo');
+            });
+            $schema->create('consultorios', function (Blueprint $t): void {
+                $t->id();
+                $t->string('nombre');
+                $t->unsignedBigInteger('sucursal_id');
+                $t->boolean('activo');
+            });
+            $schema->create('sucursal_usuario', function (Blueprint $t): void {
+                $t->uuid('usuario_id');
+                $t->unsignedBigInteger('sucursal_id');
+            });
+            $schema->create('horarios_profesionales', function (Blueprint $t): void {
+                $t->id();
+                $t->uuid('profesional_id');
+                $t->unsignedTinyInteger('dia_semana');
+                $t->time('hora_inicio');
+                $t->time('hora_fin');
+                $t->unsignedBigInteger('sucursal_id');
+                $t->unsignedBigInteger('consultorio_id');
+            });
+        }
+        $db = DB::connection('usuarios');
+        $id ??= $db->table('profesionales')->where('nombres', $nombres)->where('apellidos', $apellidos)->value('id') ?? (string) Str::uuid();
+        if (! $db->table('profesionales')->where('id', $id)->exists()) {
+            $db->table('profesionales')->insert(['id' => $id, 'usuario_id' => (string) Str::uuid(), 'nombres' => $nombres, 'apellidos' => $apellidos, 'tipo' => 'Médico/a', 'especialidades' => '[]', 'rol' => 'Tratante', 'matricula' => 'QA-'.$id, 'activo' => true]);
+        }
+        $usuario = $db->table('profesionales')->where('id', $id)->value('usuario_id') ?: (string) Str::uuid();
+        $db->table('profesionales')->where('id', $id)->update(['usuario_id' => $usuario]);
+        if (! $db->table('horarios_profesionales')->where('profesional_id', $id)->exists()) {
+            $sede = $db->table('sucursales_inventario')->insertGetId(['nombre' => 'Sucursal QA', 'activo' => true]);
+            $sala = $db->table('consultorios')->insertGetId(['nombre' => 'Consultorio QA '.$sede, 'sucursal_id' => $sede, 'activo' => true]);
+            $db->table('sucursal_usuario')->insert(['usuario_id' => $usuario, 'sucursal_id' => $sede]);
+            foreach (range(1, 7) as $dia) {
+                $db->table('horarios_profesionales')->insert(['profesional_id' => $id, 'dia_semana' => $dia, 'hora_inicio' => '00:00', 'hora_fin' => '23:59', 'sucursal_id' => $sede, 'consultorio_id' => $sala]);
+            }
+        }
+
+        return $id;
     }
 
     private function eliminarEsquemaUsuariosDePrueba(): void

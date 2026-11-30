@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Http\Middleware\VerificarSesionCompartida;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Tests\TestCase;
@@ -15,6 +16,7 @@ class ProfesionalesCompartidosTest extends TestCase
 
     private function catalogo(): string
     {
+        $this->travelTo(Carbon::parse('2026-10-30 07:00', 'America/La_Paz'));
         $this->withoutMiddleware(VerificarSesionCompartida::class);
         $this->aislarUsuarios();
         Schema::connection('usuarios')->create('tipos_inventario', function (Blueprint $t): void {
@@ -63,6 +65,7 @@ class ProfesionalesCompartidosTest extends TestCase
     public function test_cita_guarda_el_id_y_el_nombre_del_profesional_verificado(): void
     {
         $id = $this->catalogo();
+        $this->prepararAgendaDePrueba('Médico', 'Compartido', $id);
         $paciente = $this->postJson('/api/v1/pacientes', ['nombres' => 'Paciente', 'apellido_paterno' => 'Prueba', 'apellido_materno' => 'Clinico', 'ci' => 'PROF-TEST', 'fecha_nacimiento' => '1990-01-01', 'genero' => 'Femenino', 'pais' => 'Bolivia', 'departamento' => 'Cochabamba', 'como_se_entero' => 'Otro'])->assertCreated()->json('data.id');
         $datos = ['paciente_id' => $paciente, 'profesional_id' => $id, 'doctor' => 'Nombre manipulado', 'especialidad' => 'Medicina general', 'consultorio' => 'Prueba', 'fecha' => '2026-11-01', 'hora' => '08:00', 'estado' => 'confirmada'];
         $cita = $this->postJson('/api/citas', [...$datos, 'servicio_id' => 1])->assertCreated()->assertJsonPath('doctor', 'Médico Compartido')->assertJsonPath('servicioId', 1)->json('id');

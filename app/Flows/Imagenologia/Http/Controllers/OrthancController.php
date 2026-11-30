@@ -2,6 +2,7 @@
 
 namespace App\Flows\Imagenologia\Http\Controllers;
 
+use App\Flows\Imagenologia\BuscadorEstudiosOrthanc;
 use App\Flows\Pacientes\Models\Paciente;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\JsonResponse;
@@ -27,6 +28,13 @@ class OrthancController
     public function estudios(): JsonResponse
     {
         return response()->json($this->obtenerEstudios());
+    }
+
+    public function buscar(Request $request, BuscadorEstudiosOrthanc $buscador): JsonResponse
+    {
+        $datos = $request->validate(['q' => ['nullable', 'string', 'max:100']]);
+
+        return response()->json(['data' => $buscador->buscar($datos['q'] ?? '')]);
     }
 
     public function sincronizar(): JsonResponse

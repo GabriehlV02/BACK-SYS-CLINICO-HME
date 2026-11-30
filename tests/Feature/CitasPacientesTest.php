@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Http\Middleware\VerificarSesionCompartida;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Carbon;
 use Tests\TestCase;
 
 class CitasPacientesTest extends TestCase
@@ -12,6 +13,8 @@ class CitasPacientesTest extends TestCase
 
     private function datos(): array
     {
+        $this->travelTo(Carbon::parse('2026-10-30 07:00', 'America/La_Paz'));
+        $this->prepararAgendaDePrueba();
         $this->withoutMiddleware(VerificarSesionCompartida::class);
         $paciente = $this->postJson('/api/v1/pacientes', ['nombres' => 'Prueba', 'apellido_paterno' => 'Cita', 'apellido_materno' => 'Clinica', 'ci' => 'CITA-123', 'fecha_nacimiento' => '1990-01-01', 'genero' => 'Femenino', 'pais' => 'Bolivia', 'departamento' => 'Cochabamba', 'como_se_entero' => 'Otro'])->assertCreated()->json('data.id');
 
@@ -59,5 +62,45 @@ class CitasPacientesTest extends TestCase
         $this->assertDatabaseHas('citas', ['id' => $reconsulta, 'cita_origen_id' => $origen, 'tipo' => 'reconsulta', 'paciente_id' => $datos['paciente_id']]);
         $this->postJson('/api/citas', [...$datos, 'fecha' => '2026-10-31', 'tipo' => 'reconsulta', 'cita_origen_id' => $origen])->assertUnprocessable()->assertJsonValidationErrors('cita_origen_id');
         $this->postJson('/api/citas', [...$datos, 'fecha' => '2026-11-03', 'tipo' => 'reconsulta'])->assertUnprocessable()->assertJsonValidationErrors('cita_origen_id');
+    }
+
+    public function test_rechaza_dias_y_horas_pasadas_incluso_si_el_reloj_del_servidor_esta_en_utc(): void
+    {
+        $datos = $this->datos();
+        config(['app.timezone' => 'UTC']);
+        $this->travelTo(Carbon::parse('2026-11-30 13:15:00', 'America/La_Paz'));
+        foreach ([['2026-11-29', '18:00'], ['2026-11-30', '13:00'], ['2026-11-30', '13:15']] as [$fecha, $hora]) {
+            $this->postJson('/api/citas', [...$datos, 'fecha' => $fecha, 'hora' => $hora])
+                ->assertUnprocessable()->assertJsonValidationErrors('hora')->assertJsonPath('errors.hora.0', 'Selecciona una fecha y hora futura.');
+        }
+        $this->assertDatabaseCount('citas', 0);
+        $this->postJson('/api/citas', [...$datos, 'fecha' => '2026-11-30', 'hora' => '13:16'])->assertCreated();
+        $this->assertDatabaseCount('citas', 1);
+    }
+
+    public function test_medico_no_puede_tener_dos_citas_a_la_misma_hora_aunque_cambie_el_consultorio(): void
+    {
+        $datos = $this->datos();
+        $profesional = '00000000-0000-4000-8000-000000000010';
+        $this->prepararAgendaDePrueba('Doctora', 'Prueba', $profesional);
+        $this->prepararAgendaDePrueba('Otro', 'profesional');
+        $datos = [...$datos, 'profesional_id' => $profesional];
+        $id = $this->postJson('/api/citas', $datos)->assertCreated()->json('id');
+        $this->postJson('/api/citas', [...$datos, 'consultorio' => 'Consultorio diferente'])
+            ->assertUnprocessable()->assertJsonValidationErrors('hora')->assertJsonPath('errors.hora.0', 'El médico ya tiene una cita en ese horario. Selecciona otra hora.');
+        $this->assertDatabaseCount('citas', 1);
+        $this->postJson('/api/citas', [...$datos, 'profesional_id' => null, 'doctor' => 'Otro profesional', 'consultorio' => 'Otro consultorio'])->assertCreated();
+        $this->patchJson('/api/citas/'.$id.'/estado', ['estado' => 'cancelada'])->assertOk();
+        $this->postJson('/api/citas', [...$datos, 'consultorio' => 'Consultorio diferente'])->assertCreated();
+        $this->assertDatabaseCount('citas', 3);
+    }
+
+    public function test_reserva_anterior_sin_id_de_profesional_tambien_bloquea_al_medico(): void
+    {
+        $datos = $this->datos();
+        $this->postJson('/api/citas', $datos)->assertCreated();
+        $this->postJson('/api/citas', [...$datos, 'doctor' => '  PROFESIONAL PRUEBA  ', 'consultorio' => 'Consultorio diferente'])
+            ->assertUnprocessable()->assertJsonValidationErrors('hora');
+        $this->assertDatabaseCount('citas', 1);
     }
 }

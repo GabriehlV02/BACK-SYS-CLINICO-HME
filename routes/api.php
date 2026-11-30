@@ -32,6 +32,7 @@ use App\Http\Controllers\AtencionConsultaController;
 use App\Http\Controllers\CitasController;
 use App\Http\Controllers\ConfiguracionSignosVitalesController;
 use App\Http\Controllers\DiagnosticosController;
+use App\Http\Controllers\HorariosConsultaController;
 use App\Http\Controllers\InstrumentalQuirurgicoController;
 use App\Http\Controllers\InsumosEnfermeriaController;
 use App\Http\Controllers\MiActividadController;
@@ -83,6 +84,7 @@ Route::middleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::c
     Route::put('/v1/configuracion/signos-vitales/{signo}', [ConfiguracionSignosVitalesController::class, 'update']);
     Route::delete('/v1/configuracion/signos-vitales/{signo}', [ConfiguracionSignosVitalesController::class, 'destroy']);
     Route::get('/v1/profesionales', ProfesionalesCompartidosController::class);
+    Route::get('/v1/profesionales/{profesional}/horarios', HorariosConsultaController::class)->whereUuid('profesional');
     Route::get('/v1/diagnosticos', [DiagnosticosController::class, 'index']);
     Route::get('/v1/citas/{cita}/atencion', [AtencionConsultaController::class, 'show'])->whereNumber('cita');
     Route::post('/v1/citas/{cita}/atencion/iniciar', [AtencionConsultaController::class, 'iniciar'])->whereNumber('cita');
@@ -141,6 +143,7 @@ Route::middleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::c
 
     Route::prefix('orthanc')->controller(OrthancController::class)->group(function (): void {
         Route::get('/estado', 'estado');
+        Route::get('/estudios/buscar', 'buscar');
         Route::get('/estudios', 'estudios');
         Route::post('/sincronizar', 'sincronizar');
         Route::get('/estudios/{id}/archivo', 'archivo');

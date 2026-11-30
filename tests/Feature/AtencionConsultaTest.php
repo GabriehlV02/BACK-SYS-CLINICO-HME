@@ -6,6 +6,7 @@ use App\Flows\Autenticacion\AccesoCompartido;
 use App\Http\Middleware\VerificarSesionCompartida;
 use Illuminate\Auth\GenericUser;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Tests\TestCase;
 
@@ -23,6 +24,9 @@ class AtencionConsultaTest extends TestCase
 
     public function test_guarda_atencion_de_la_cita_y_protege_contra_cambios_concurrentes(): void
     {
+        $this->travelTo(Carbon::parse('2026-10-30 07:00', 'America/La_Paz'));
+        $this->prepararAgendaDePrueba();
+        $this->prepararAgendaDePrueba('Médico', '');
         $this->withoutMiddleware(VerificarSesionCompartida::class);
         $this->actingAs(new GenericUser(['id' => '00000000-0000-4000-8000-000000000001']));
         $this->mock(AccesoCompartido::class, fn ($mock) => $mock->shouldReceive('esAdministrador')->andReturnTrue());
@@ -56,6 +60,9 @@ class AtencionConsultaTest extends TestCase
 
     public function test_historial_muestra_solo_atenciones_finalizadas_anteriores_del_mismo_paciente(): void
     {
+        $this->travelTo(Carbon::parse('2026-10-30 07:00', 'America/La_Paz'));
+        $this->prepararAgendaDePrueba();
+        $this->prepararAgendaDePrueba('Médico', '');
         $this->withoutMiddleware(VerificarSesionCompartida::class);
         $this->actingAs(new GenericUser(['id' => '00000000-0000-4000-8000-000000000001']));
         $this->mock(AccesoCompartido::class, fn ($mock) => $mock->shouldReceive('esAdministrador')->andReturnTrue());
@@ -83,6 +90,9 @@ class AtencionConsultaTest extends TestCase
 
     public function test_historial_no_se_expone_a_usuarios_sin_permiso(): void
     {
+        $this->travelTo(Carbon::parse('2026-10-30 07:00', 'America/La_Paz'));
+        $this->prepararAgendaDePrueba();
+        $this->prepararAgendaDePrueba('Médico', '');
         $this->withoutMiddleware(VerificarSesionCompartida::class);
         $this->actingAs(new GenericUser(['id' => '00000000-0000-4000-8000-000000000001']));
         $paciente = $this->postJson('/api/v1/pacientes', ['nombres' => 'Prueba', 'apellido_paterno' => 'Cita', 'apellido_materno' => 'Clinica', 'ci' => 'HIST-3', 'fecha_nacimiento' => '1990-01-01', 'genero' => 'Femenino', 'pais' => 'Bolivia', 'departamento' => 'Cochabamba', 'como_se_entero' => 'Otro'])->assertCreated()->json('data.id');
@@ -92,5 +102,37 @@ class AtencionConsultaTest extends TestCase
             $mock->shouldReceive('permisos')->andReturn([]);
         });
         $this->getJson('/api/v1/citas/'.$cita.'/historial')->assertForbidden();
+    }
+
+    public function test_conserva_documentos_y_antecedentes_al_guardar_otras_secciones(): void
+    {
+        $this->travelTo(Carbon::parse('2026-10-30 07:00', 'America/La_Paz'));
+        $this->prepararAgendaDePrueba();
+        $this->prepararAgendaDePrueba('Médico', '');
+        $this->withoutMiddleware(VerificarSesionCompartida::class);
+        $this->actingAs(new GenericUser(['id' => '00000000-0000-4000-8000-000000000001']));
+        $this->mock(AccesoCompartido::class, fn ($mock) => $mock->shouldReceive('esAdministrador')->andReturnTrue());
+        $paciente = $this->postJson('/api/v1/pacientes', ['nombres' => 'Prueba', 'apellido_paterno' => 'Consulta', 'apellido_materno' => 'Persistente', 'ci' => 'DOC-CONSULTA-1', 'fecha_nacimiento' => '1990-01-01', 'genero' => 'Femenino', 'pais' => 'Bolivia', 'departamento' => 'Cochabamba', 'como_se_entero' => 'Otro'])->assertCreated()->json('data.id');
+        $cita = $this->postJson('/api/citas', ['paciente_id' => $paciente, 'doctor' => 'Profesional prueba', 'especialidad' => 'General', 'consultorio' => '1', 'fecha' => '2026-11-23', 'hora' => '10:00', 'estado' => 'confirmada'])->assertCreated()->json('id');
+        $url = '/api/v1/citas/'.$cita.'/atencion';
+        $contenido = ['motivo' => 'Control', 'enfermedadActual' => '', 'examenFisico' => '', 'antecedentes' => '', 'notas' => '', 'diagnosticos' => [], 'revision' => ['general' => '{"estados":["Estable"],"detalle":"Evaluación registrada"}'], 'ordenes' => []];
+        $recetas = [['tipo' => 'Receta médica', 'detalle' => 'Indicaciones de prueba', 'receta' => ['id' => 'receta-1', 'medicamentos' => [['nombre' => 'Medicamento de prueba', 'dosis' => 'Dosis de prueba']], 'indicaciones' => 'Control']]];
+        $ordenes = [['tipo' => 'Internación', 'detalle' => 'Observación', 'datos' => ['servicio' => 'Medicina interna', 'diagnostico' => 'Observación']]];
+        $antecedentes = ['alergicos' => 'Alergia a medicamentos'];
+        $this->putJson($url, ['version' => null, 'finalizar' => false, 'contenido' => [...$contenido, 'antecedentesEstructurados' => $antecedentes, 'documentos' => ['recetas' => $recetas, 'ordenes' => $ordenes]]])->assertOk();
+
+        $this->putJson($url, ['version' => 1, 'finalizar' => false, 'contenido' => [...$contenido, 'notas' => 'Nueva evolución']])->assertOk()->assertJsonPath('data.version', 2);
+
+        $guardado = json_decode(DB::table('atenciones_consulta')->where('cita_id', $cita)->value('contenido'), true, 512, JSON_THROW_ON_ERROR);
+        $this->assertSame($recetas, $guardado['documentos']['recetas']);
+        $this->assertSame($ordenes, $guardado['documentos']['ordenes']);
+        $this->assertSame($antecedentes, $guardado['antecedentesEstructurados']);
+        $this->getJson($url)->assertOk()->assertJsonPath('data.contenido.notas', 'Nueva evolución')->assertJsonPath('data.contenido.revision.general', $contenido['revision']['general']);
+
+        $laboratorio = [['tipo' => 'Laboratorio', 'detalle' => 'Hemograma', 'estudios' => [['id' => 'lab-1', 'nombre' => 'Hemograma']]]];
+        $this->putJson($url, ['version' => 2, 'finalizar' => false, 'contenido' => [...$contenido, 'documentos' => ['ordenes' => $laboratorio]]])->assertOk();
+        $lectura = $this->getJson($url)->assertOk();
+        $this->assertSame($recetas, $lectura->json('data.contenido.documentos.recetas'));
+        $this->assertSame($laboratorio, $lectura->json('data.contenido.documentos.ordenes'));
     }
 }
