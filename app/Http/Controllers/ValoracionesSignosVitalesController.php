@@ -111,6 +111,26 @@ class ValoracionesSignosVitalesController extends Controller
         return response()->json($resumen)->header('Cache-Control', 'private, no-store');
     }
 
+    public function historialPerfilPaciente(Request $request, string $paciente): JsonResponse
+    {
+        $token = (string) config('services.perfil_signos_token');
+        abort_unless($token !== '' && hash_equals($token, (string) $request->bearerToken()), 401);
+
+        $mediciones = array_map(function (array $toma): array {
+            return [
+                'id' => $toma['id'],
+                'fecha' => Carbon::parse($toma['fecha'], config('app.timezone'))->toIso8601String(),
+                'servicio' => $toma['servicio'],
+                'valores' => array_values(array_map(fn (array $valor): array => [
+                    'id' => (string) ($valor['id'] ?? ''), 'nombre' => (string) ($valor['nombre'] ?? ''),
+                    'valor' => $valor['valor'], 'unidad' => (string) ($valor['unidad'] ?? ''),
+                ], array_filter($toma['mediciones'], fn (array $valor): bool => isset($valor['valor']) && (is_string($valor['valor']) || is_numeric($valor['valor']))))),
+            ];
+        }, $this->historial($paciente));
+
+        return response()->json(['data' => $mediciones])->header('Cache-Control', 'private, no-store');
+    }
+
     private function historial(string $paciente): array
     {
         $historial = [];
