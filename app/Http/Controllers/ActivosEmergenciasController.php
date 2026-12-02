@@ -1,0 +1,113 @@
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Flows\Autenticacion\AccesoCompartido;
+use Illuminate\Database\Query\Builder;
+use Illuminate\Database\UniqueConstraintViolationException;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
+use Symfony\Component\HttpFoundation\StreamedResponse;
+
+class ActivosEmergenciasController extends Controller
+{
+    public function __construct(private AccesoCompartido $acceso) {}
+
+    private function autorizar(Request $request): void
+    {
+        if (! $this->acceso->esAdministrador((string) $request->user()->id)) {
+            $this->acceso->exigir((string) $request->user()->id, 'INVENTARIO_GESTIONAR');
+        }
+    }
+
+    public function index(Request $request): JsonResponse
+    {
+        $this->autorizar($request);
+        $filtros = $request->validate([
+            'buscar' => ['nullable', 'string', 'max:180'],
+            'tipo' => ['nullable', 'string', 'max:120'],
+            'marca' => ['nullable', 'string', 'max:120'],
+            'existencias' => ['nullable', Rule::in(['con', 'sin'])],
+            'foto' => ['nullable', Rule::in(['con', 'sin'])],
+            'page' => ['nullable', 'integer', 'min:1'],
+        ]);
+        $consulta = DB::table('activos_emergencias')->select('id', 'nombre', 'tipo', 'cantidad', 'marca', 'medidas', 'codigo', 'piezas', 'observaciones')
+            ->selectRaw('CASE WHEN foto_path IS NULL THEN 0 ELSE 1 END as tiene_foto');
+        if (! empty($filtros['buscar'])) {
+            $buscar = '%'.mb_strtolower($filtros['buscar']).'%';
+            $consulta->where(function (Builder $q) use ($buscar): void {
+                foreach (['nombre', 'tipo', 'codigo', 'marca', 'medidas', 'observaciones'] as $campo) {
+                    $q->orWhereRaw('LOWER('.$campo.') LIKE ?', [$buscar]);
+                }
+            });
+        }
+        if (! empty($filtros['marca'])) {
+            $consulta->where('marca', $filtros['marca']);
+        }
+        if (! empty($filtros['tipo'])) {
+            $consulta->where('tipo', $filtros['tipo']);
+        }
+        if (! empty($filtros['existencias'])) {
+            $consulta->where('cantidad', $filtros['existencias'] === 'con' ? '>' : '=', 0);
+        }
+        if (! empty($filtros['foto'])) {
+            $filtros['foto'] === 'con' ? $consulta->whereNotNull('foto_path') : $consulta->whereNull('foto_path');
+        }
+        $pagina = $consulta->orderBy('nombre')->orderBy('id')->paginate(50);
+
+        return response()->json([
+            'data' => $pagina->items(),
+            'total' => $pagina->total(), 'page' => $pagina->currentPage(), 'last_page' => $pagina->lastPage(),
+            'marcas' => DB::table('activos_emergencias')->whereNotNull('marca')->distinct()->orderBy('marca')->pluck('marca'),
+            'tipos' => DB::table('activos_emergencias')->distinct()->orderBy('tipo')->pluck('tipo'),
+        ]);
+    }
+
+    public function store(Request $request): JsonResponse
+    {
+        $this->autorizar($request);
+        $request->merge(['codigo' => mb_strtoupper(trim((string) $request->input('codigo')))]);
+        $datos = $request->validate([
+            'nombre' => ['required', 'string', 'max:180'],
+            'tipo' => ['required', 'string', 'max:120'],
+            'codigo' => ['required', 'string', 'max:80', Rule::unique('activos_emergencias', 'codigo')],
+            'cantidad' => ['required', 'integer', 'min:0', 'max:1000000'],
+            'piezas' => ['required', 'integer', 'min:1', 'max:1000000'],
+            'marca' => ['nullable', 'string', 'max:120'],
+            'medidas' => ['nullable', 'string', 'max:180'],
+            'observaciones' => ['nullable', 'string', 'max:5000'],
+            'foto' => ['nullable', 'image', 'mimes:jpg,jpeg,png,webp', 'max:2048', 'dimensions:max_width=6000,max_height=6000'],
+        ]);
+        $foto = $request->file('foto')?->store('activos-emergencias', 'local');
+        unset($datos['foto']);
+        try {
+            $id = DB::table('activos_emergencias')->insertGetId([
+                ...$datos, 'foto_path' => $foto, 'registrado_por' => (string) $request->user()->id,
+                'created_at' => now(), 'updated_at' => now(),
+            ]);
+        } catch (\Throwable $error) {
+            if ($foto) {
+                Storage::disk('local')->delete($foto);
+            }
+            if ($error instanceof UniqueConstraintViolationException) {
+                throw ValidationException::withMessages(['codigo' => 'Ya existe un activo con este código.']);
+            }
+            throw $error;
+        }
+
+        return response()->json(['data' => ['id' => $id], 'message' => 'Activo registrado.'], 201);
+    }
+
+    public function foto(Request $request, int $activo): StreamedResponse
+    {
+        $this->autorizar($request);
+        $ruta = DB::table('activos_emergencias')->where('id', $activo)->value('foto_path');
+        abort_unless($ruta && Storage::disk('local')->exists($ruta), 404);
+
+        return Storage::disk('local')->response($ruta, null, ['Cache-Control' => 'private, max-age=300', 'X-Content-Type-Options' => 'nosniff']);
+    }
+}

@@ -28,6 +28,7 @@ use App\Flows\Usuarios\Http\AuditoriaUsuariosController;
 use App\Flows\Usuarios\Http\AuditoriaVentasController;
 use App\Flows\Usuarios\Http\RolesController;
 use App\Flows\Usuarios\Http\UsuariosController;
+use App\Http\Controllers\ActivosEmergenciasController;
 use App\Http\Controllers\AtencionConsultaController;
 use App\Http\Controllers\CitasController;
 use App\Http\Controllers\ConfiguracionSignosVitalesController;
@@ -62,6 +63,9 @@ Route::post('/recuperar-contrasena', SolicitarRecuperacionContrasenaController::
 Route::post('/restablecer-contrasena', RestablecerContrasenaController::class)->middleware('throttle:restablecer-contrasena');
 
 Route::middleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class])->group(function (): void {
+    Route::get('/v1/emergencias/activos', [ActivosEmergenciasController::class, 'index']);
+    Route::post('/v1/emergencias/activos', [ActivosEmergenciasController::class, 'store']);
+    Route::get('/v1/emergencias/activos/{activo}/foto', [ActivosEmergenciasController::class, 'foto'])->whereNumber('activo');
     Route::get('/v1/enfermeria/insumos/opciones', [InsumosEnfermeriaController::class, 'opciones']);
     Route::get('/v1/enfermeria/insumos/stock', [InsumosEnfermeriaController::class, 'stock']);
     Route::get('/v1/enfermeria/insumos/solicitudes', [InsumosEnfermeriaController::class, 'index']);
