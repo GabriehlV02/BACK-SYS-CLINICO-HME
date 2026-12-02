@@ -2,11 +2,17 @@
 
 namespace App\Flows\Pacientes\Requests;
 
+use App\Flows\Pacientes\Services\RegistrarPacienteService;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
 
 class RegistrarPacienteRequest extends FormRequest
 {
+    protected function prepareForValidation(): void
+    {
+        $this->merge(RegistrarPacienteService::normalizarDatos($this->only(array_keys($this->rules()))));
+    }
+
     public function authorize(): bool
     {
         return true;

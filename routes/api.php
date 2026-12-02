@@ -39,6 +39,7 @@ use App\Http\Controllers\InstrumentalQuirurgicoController;
 use App\Http\Controllers\InsumosEnfermeriaController;
 use App\Http\Controllers\MiActividadController;
 use App\Http\Controllers\PacienteFichaController;
+use App\Http\Controllers\PacientePortalController;
 use App\Http\Controllers\ProfesionalesCompartidosController;
 use App\Http\Controllers\ServiciosSignosVitalesController;
 use App\Http\Controllers\UnidadesMedidaSignosVitalesController;
@@ -50,6 +51,7 @@ use App\Http\Middleware\VerificarIntegracionContable;
 use App\Http\Middleware\VerificarSesionCompartida;
 use Illuminate\Support\Facades\Route;
 
+Route::get('/integraciones/portal/pacientes/por-ci', PacientePortalController::class)->middleware('throttle:60,1');
 Route::get('/integraciones/portal/pacientes/{paciente}/signos-vitales', [ValoracionesSignosVitalesController::class, 'perfilPaciente'])->whereUuid('paciente')->middleware('throttle:60,1');
 Route::get('/integraciones/portal/pacientes/{paciente}/historial-mediciones', [ValoracionesSignosVitalesController::class, 'historialPerfilPaciente'])->whereUuid('paciente')->middleware('throttle:60,1');
 Route::get('/integraciones/portal/pacientes/{paciente}/historial-atenciones', HistorialAtencionPortalController::class)->whereUuid('paciente')->middleware('throttle:60,1');

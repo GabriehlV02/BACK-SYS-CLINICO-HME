@@ -69,7 +69,7 @@ class VinculosPacientesTest extends TestCase
             'documento' => 'VINC-123', 'nit' => '', 'complemento' => '', 'observaciones' => str_repeat('a', 250),
             'telefono' => '70000002', 'cambiosPaciente' => ['telefono' => '70000002'],
         ])->assertOk()->assertJsonPath('pacienteId', $paciente['id'])->assertJsonPath('identidad.telefono', '70000002');
-        $this->assertDatabaseHas('pacientes', ['id' => $paciente['id'], 'telefono' => '70000002', 'nombres' => 'Prueba']);
+        $this->assertDatabaseHas('pacientes', ['id' => $paciente['id'], 'telefono' => '70000002', 'nombres' => 'PRUEBA']);
         $this->getJson('/api/emergencias')->assertOk()->assertJsonPath('cuentas.0.identidad.observaciones', str_repeat('a', 250));
         $this->postJson("/api/emergencias/{$id}/identidad", ['revision' => $respuesta->json('revision'), 'pacienteId' => $paciente['id'], 'documento' => 'CI-DIFERENTE', 'telefono' => '70000003', 'cambiosPaciente' => ['telefono' => '70000003']])->assertUnprocessable();
         $this->assertDatabaseHas('pacientes', ['id' => $paciente['id'], 'telefono' => '70000002']);
@@ -114,6 +114,6 @@ class VinculosPacientesTest extends TestCase
         Http::fake(['contable.test/api/integraciones/clinico/clientes' => Http::response(['data' => ['id' => 'cliente-compartido', 'paciente_id' => $paciente['id']]], 201)]);
         $this->postJson('/api/v1/pacientes/'.$paciente['id'].'/cliente-contable', ['nombres' => 'Manipulado'])
             ->assertCreated()->assertJsonPath('data.paciente_id', $paciente['id']);
-        Http::assertSent(fn ($request) => $request['id'] === $paciente['id'] && $request['nombres'] === 'Prueba' && $request->hasHeader('Authorization', 'Bearer '.str_repeat('x', 48)));
+        Http::assertSent(fn ($request) => $request['id'] === $paciente['id'] && $request['nombres'] === 'PRUEBA' && $request->hasHeader('Authorization', 'Bearer '.str_repeat('x', 48)));
     }
 }

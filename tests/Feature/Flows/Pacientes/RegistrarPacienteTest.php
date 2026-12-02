@@ -30,9 +30,9 @@ class RegistrarPacienteTest extends TestCase
             'responsable_telefono' => '70000001', 'responsable_parentesco' => 'Madre'];
         $id = $this->postJson('/api/v1/pacientes', $datos)->assertCreated()->json('data.id');
         $this->assertDatabaseHas('pacientes', ['id' => $id, 'nit' => '123456789', 'ci_con_qr' => true,
-            'complemento_ci' => '1A', 'direccion_domicilio' => 'Calle de prueba']);
-        $this->assertDatabaseHas('registros_admision_paciente', ['paciente_id' => $id, 'habilitado' => false, 'observaciones' => 'Registro de prueba']);
-        $this->assertDatabaseHas('paciente_responsables', ['paciente_id' => $id, 'ci' => 'TEST-RESP', 'nombre_completo' => 'Responsable Prueba']);
+            'complemento_ci' => '1A', 'direccion_domicilio' => 'CALLE DE PRUEBA']);
+        $this->assertDatabaseHas('registros_admision_paciente', ['paciente_id' => $id, 'habilitado' => false, 'observaciones' => 'REGISTRO DE PRUEBA']);
+        $this->assertDatabaseHas('paciente_responsables', ['paciente_id' => $id, 'ci' => 'TEST-RESP', 'nombre_completo' => 'RESPONSABLE PRUEBA']);
         $this->getJson('/api/v1/pacientes')->assertOk()->assertJsonPath('total', 1)->assertJsonPath('data.0.id', $id);
     }
 
@@ -80,6 +80,6 @@ class RegistrarPacienteTest extends TestCase
 
         $response->assertCreated()->assertJsonPath('data.ci', '1234567');
         $this->assertDatabaseHas('pacientes', ['ci' => '1234567']);
-        $this->assertDatabaseHas('registros_admision_paciente', ['como_se_entero' => 'Recomendación']);
+        $this->assertDatabaseHas('registros_admision_paciente', ['como_se_entero' => 'RECOMENDACIÓN']);
     }
 }

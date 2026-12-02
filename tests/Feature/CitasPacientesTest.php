@@ -24,7 +24,7 @@ class CitasPacientesTest extends TestCase
     public function test_cita_conserva_la_referencia_y_lee_la_identidad_del_paciente(): void
     {
         $datos = $this->datos();
-        $id = $this->postJson('/api/citas', [...$datos, 'paciente' => 'Nombre manipulado'])->assertCreated()->assertJsonPath('paciente', 'Prueba Cita Clinica')->json('id');
+        $id = $this->postJson('/api/citas', [...$datos, 'paciente' => 'Nombre manipulado'])->assertCreated()->assertJsonPath('paciente', 'PRUEBA CITA CLINICA')->json('id');
         $this->getJson('/api/citas')->assertOk()->assertJsonPath('0.pacienteId', $datos['paciente_id']);
         $this->assertDatabaseHas('citas', ['id' => $id, 'paciente_id' => $datos['paciente_id']]);
         $this->assertDatabaseCount('pacientes', 1);

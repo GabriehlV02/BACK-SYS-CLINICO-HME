@@ -9,8 +9,15 @@ use Illuminate\Support\Facades\DB;
 
 class RegistrarPacienteService
 {
+    public static function normalizarDatos(array $datos): array
+    {
+        return array_map(fn (mixed $valor): mixed => is_string($valor) ? mb_strtoupper($valor, 'UTF-8') : $valor, $datos);
+    }
+
     public function ejecutar(array $datos): Paciente
     {
+        $datos = self::normalizarDatos($datos);
+
         return DB::transaction(function () use ($datos): Paciente {
             $datos['ci_con_qr'] = $datos['ci_con_qr'] ?? false;
             $datos['afroamericano'] = $datos['afroamericano'] ?? false;
