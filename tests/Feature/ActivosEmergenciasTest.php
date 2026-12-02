@@ -18,6 +18,47 @@ class ActivosEmergenciasTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_separa_listados_filtros_y_registros_por_area(): void
+    {
+        $this->autorizar();
+        $rutas = ['/api/v1/emergencias/activos', '/api/v1/inventario/triaje-ambulatorio/activos', '/api/v1/inventario/internacion/activos'];
+        foreach ($rutas as $indice => $ruta) {
+            $this->postJson($ruta, [...$this->datos(), 'codigo' => 'AREA-'.$indice, 'marca' => 'Marca '.$indice, 'area' => 'otra'])->assertCreated();
+        }
+        foreach ($rutas as $indice => $ruta) {
+            $this->getJson($ruta)->assertOk()->assertJsonPath('total', 1)
+                ->assertJsonPath('data.0.codigo', 'AREA-'.$indice)
+                ->assertJsonPath('marcas', ['Marca '.$indice])->assertJsonCount(1, 'tipos');
+        }
+        $this->assertDatabaseHas('activos_emergencias', ['codigo' => 'AREA-0', 'area' => 'emergencias']);
+        $this->assertDatabaseHas('activos_emergencias', ['codigo' => 'AREA-1', 'area' => 'triaje-ambulatorio']);
+        $this->assertDatabaseHas('activos_emergencias', ['codigo' => 'AREA-2', 'area' => 'internacion']);
+        $this->getJson('/api/v1/inventario/otra/activos')->assertNotFound();
+    }
+
+    public function test_las_fotos_no_se_consultan_desde_otra_area(): void
+    {
+        Storage::fake('local');
+        $this->autorizar();
+        Storage::disk('local')->put('activos-emergencias/prueba.png', 'foto');
+        $id = DB::table('activos_emergencias')->insertGetId([
+            ...$this->datos(), 'area' => 'internacion', 'foto_path' => 'activos-emergencias/prueba.png',
+            'registrado_por' => (string) Str::uuid(), 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $this->get('/api/v1/inventario/internacion/activos/'.$id.'/foto')->assertOk();
+        $this->get('/api/v1/inventario/triaje-ambulatorio/activos/'.$id.'/foto')->assertNotFound();
+        $this->get('/api/v1/emergencias/activos/'.$id.'/foto')->assertNotFound();
+    }
+
+    public function test_las_nuevas_areas_exigen_permiso_de_inventario(): void
+    {
+        $this->autorizar(false);
+        foreach (['triaje-ambulatorio', 'internacion'] as $area) {
+            $this->getJson('/api/v1/inventario/'.$area.'/activos')->assertForbidden();
+            $this->postJson('/api/v1/inventario/'.$area.'/activos', $this->datos())->assertForbidden();
+        }
+    }
+
     private function autorizar(bool $permitir = true): void
     {
         $this->withoutMiddleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class]);

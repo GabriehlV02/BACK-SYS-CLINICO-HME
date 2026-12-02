@@ -17,6 +17,11 @@ class ActivosEmergenciasController extends Controller
 {
     public function __construct(private AccesoCompartido $acceso) {}
 
+    private function area(Request $request): string
+    {
+        return $request->route('area') ?? 'emergencias';
+    }
+
     private function autorizar(Request $request): void
     {
         if (! $this->acceso->esAdministrador((string) $request->user()->id)) {
@@ -35,7 +40,7 @@ class ActivosEmergenciasController extends Controller
             'foto' => ['nullable', Rule::in(['con', 'sin'])],
             'page' => ['nullable', 'integer', 'min:1'],
         ]);
-        $consulta = DB::table('activos_emergencias')->select('id', 'nombre', 'tipo', 'cantidad', 'marca', 'medidas', 'codigo', 'piezas', 'observaciones')
+        $consulta = DB::table('activos_emergencias')->where('area', $this->area($request))->select('id', 'nombre', 'tipo', 'cantidad', 'marca', 'medidas', 'codigo', 'piezas', 'observaciones')
             ->selectRaw('CASE WHEN foto_path IS NULL THEN 0 ELSE 1 END as tiene_foto');
         if (! empty($filtros['buscar'])) {
             $buscar = '%'.mb_strtolower($filtros['buscar']).'%';
@@ -62,8 +67,8 @@ class ActivosEmergenciasController extends Controller
         return response()->json([
             'data' => $pagina->items(),
             'total' => $pagina->total(), 'page' => $pagina->currentPage(), 'last_page' => $pagina->lastPage(),
-            'marcas' => DB::table('activos_emergencias')->whereNotNull('marca')->distinct()->orderBy('marca')->pluck('marca'),
-            'tipos' => DB::table('activos_emergencias')->distinct()->orderBy('tipo')->pluck('tipo'),
+            'marcas' => DB::table('activos_emergencias')->where('area', $this->area($request))->whereNotNull('marca')->distinct()->orderBy('marca')->pluck('marca'),
+            'tipos' => DB::table('activos_emergencias')->where('area', $this->area($request))->distinct()->orderBy('tipo')->pluck('tipo'),
         ]);
     }
 
@@ -86,7 +91,7 @@ class ActivosEmergenciasController extends Controller
         unset($datos['foto']);
         try {
             $id = DB::table('activos_emergencias')->insertGetId([
-                ...$datos, 'foto_path' => $foto, 'registrado_por' => (string) $request->user()->id,
+                ...$datos, 'area' => $this->area($request), 'foto_path' => $foto, 'registrado_por' => (string) $request->user()->id,
                 'created_at' => now(), 'updated_at' => now(),
             ]);
         } catch (\Throwable $error) {
@@ -102,10 +107,10 @@ class ActivosEmergenciasController extends Controller
         return response()->json(['data' => ['id' => $id], 'message' => 'Activo registrado.'], 201);
     }
 
-    public function foto(Request $request, int $activo): StreamedResponse
+    public function foto(Request $request): StreamedResponse
     {
         $this->autorizar($request);
-        $ruta = DB::table('activos_emergencias')->where('id', $activo)->value('foto_path');
+        $ruta = DB::table('activos_emergencias')->where('area', $this->area($request))->where('id', $request->route('activo'))->value('foto_path');
         abort_unless($ruta && Storage::disk('local')->exists($ruta), 404);
 
         return Storage::disk('local')->response($ruta, null, ['Cache-Control' => 'private, max-age=300', 'X-Content-Type-Options' => 'nosniff']);
