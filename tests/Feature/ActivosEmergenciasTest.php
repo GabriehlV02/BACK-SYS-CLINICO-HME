@@ -21,7 +21,7 @@ class ActivosEmergenciasTest extends TestCase
     public function test_separa_listados_filtros_y_registros_por_area(): void
     {
         $this->autorizar();
-        $rutas = ['/api/v1/emergencias/activos', '/api/v1/inventario/triaje-ambulatorio/activos', '/api/v1/inventario/internacion/activos'];
+        $rutas = ['/api/v1/emergencias/activos', '/api/v1/inventario/triaje-ambulatorio/activos', '/api/v1/inventario/internacion/activos', '/api/v1/inventario/uci/activos', '/api/v1/inventario/quirofano/activos'];
         foreach ($rutas as $indice => $ruta) {
             $this->postJson($ruta, [...$this->datos(), 'codigo' => 'AREA-'.$indice, 'marca' => 'Marca '.$indice, 'area' => 'otra'])->assertCreated();
         }
@@ -33,6 +33,8 @@ class ActivosEmergenciasTest extends TestCase
         $this->assertDatabaseHas('activos_emergencias', ['codigo' => 'AREA-0', 'area' => 'emergencias']);
         $this->assertDatabaseHas('activos_emergencias', ['codigo' => 'AREA-1', 'area' => 'triaje-ambulatorio']);
         $this->assertDatabaseHas('activos_emergencias', ['codigo' => 'AREA-2', 'area' => 'internacion']);
+        $this->assertDatabaseHas('activos_emergencias', ['codigo' => 'AREA-3', 'area' => 'uci']);
+        $this->assertDatabaseHas('activos_emergencias', ['codigo' => 'AREA-4', 'area' => 'quirofano']);
         $this->getJson('/api/v1/inventario/otra/activos')->assertNotFound();
     }
 
@@ -47,13 +49,15 @@ class ActivosEmergenciasTest extends TestCase
         ]);
         $this->get('/api/v1/inventario/internacion/activos/'.$id.'/foto')->assertOk();
         $this->get('/api/v1/inventario/triaje-ambulatorio/activos/'.$id.'/foto')->assertNotFound();
+        $this->get('/api/v1/inventario/uci/activos/'.$id.'/foto')->assertNotFound();
+        $this->get('/api/v1/inventario/quirofano/activos/'.$id.'/foto')->assertNotFound();
         $this->get('/api/v1/emergencias/activos/'.$id.'/foto')->assertNotFound();
     }
 
     public function test_las_nuevas_areas_exigen_permiso_de_inventario(): void
     {
         $this->autorizar(false);
-        foreach (['triaje-ambulatorio', 'internacion'] as $area) {
+        foreach (['triaje-ambulatorio', 'internacion', 'uci', 'quirofano'] as $area) {
             $this->getJson('/api/v1/inventario/'.$area.'/activos')->assertForbidden();
             $this->postJson('/api/v1/inventario/'.$area.'/activos', $this->datos())->assertForbidden();
         }
