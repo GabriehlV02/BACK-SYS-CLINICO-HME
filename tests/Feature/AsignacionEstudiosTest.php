@@ -59,8 +59,25 @@ class AsignacionEstudiosTest extends TestCase
 
     public function test_requiere_sesion_para_cargar_y_consultar_asignaciones(): void
     {
+        $this->getJson('/api/v1/estudios/biblioteca')->assertUnauthorized();
         $this->getJson('/api/v1/estudios/interpretaciones')->assertUnauthorized();
         $this->postJson('/api/v1/estudios/'.Str::uuid().'/archivo', [])->assertUnauthorized();
+    }
+
+    public function test_biblioteca_conserva_el_estudio_cargado_y_la_agenda_solo_muestra_pendientes(): void
+    {
+        [$estudio, $medico] = $this->preparar();
+        $this->getJson('/api/v1/estudios/agenda')->assertOk()->assertJsonPath('data.0.id', $estudio);
+        $this->cargar($estudio, $medico)->assertOk();
+
+        $this->getJson('/api/v1/estudios/agenda')->assertOk()->assertJsonCount(0, 'data');
+        $this->getJson('/api/v1/estudios/biblioteca')->assertOk()
+            ->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $estudio)
+            ->assertJsonPath('data.0.estado', 'REALIZADO')->assertJsonMissingPath('data.0.informe');
+
+        DB::table('estudios')->where('id', $estudio)->update(['estado' => 'INFORMADO']);
+        $this->getJson('/api/v1/estudios/biblioteca')->assertOk()->assertJsonPath('data.0.estado', 'INFORMADO');
+        $this->assertDatabaseHas('estudios', ['id' => $estudio, 'estado' => 'INFORMADO']);
     }
 
     public function test_guarda_archivo_y_asignacion_juntos(): void

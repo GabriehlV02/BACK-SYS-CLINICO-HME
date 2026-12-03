@@ -20,6 +20,13 @@ use Throwable;
 
 class EstudiosController
 {
+    public function biblioteca(): JsonResponse
+    {
+        return response()->json(['data' => DB::table('estudios')->join('pacientes', 'pacientes.id', '=', 'estudios.paciente_id')
+            ->whereIn('estudios.tipo', ['TOMOGRAFIA', 'ECOGRAFIA', 'ECOCARDIOGRAMA', 'RADIOGRAFIA'])
+            ->orderByDesc('estudios.solicitado_en')->get(['estudios.id', 'estudios.paciente_id', 'estudios.tipo', 'estudios.nombre', 'estudios.estado', 'estudios.indicaciones', 'estudios.solicitado_en', 'pacientes.nombres', 'pacientes.apellido_paterno', 'pacientes.apellido_materno', 'pacientes.ci'])]);
+    }
+
     public function agenda(): JsonResponse
     {
         return response()->json(['data' => DB::table('estudios')->join('pacientes', 'pacientes.id', '=', 'estudios.paciente_id')

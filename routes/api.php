@@ -181,6 +181,7 @@ Route::middleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::c
         Route::post('/pacientes', RegistrarPacienteController::class);
         Route::get('/pacientes', ListarPacientesController::class);
         Route::get('/estudios/agenda', [EstudiosController::class, 'agenda']);
+        Route::get('/estudios/biblioteca', [EstudiosController::class, 'biblioteca']);
         Route::get('/estudios/interpretaciones', [EstudiosController::class, 'interpretaciones']);
         Route::get('/estudios/interpretaciones/realizadas', [EstudiosController::class, 'interpretacionesRealizadas']);
         Route::post('/estudios/{estudio}/archivo', [EstudiosController::class, 'subirArchivo']);
