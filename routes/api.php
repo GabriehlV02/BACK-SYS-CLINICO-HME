@@ -85,6 +85,8 @@ Route::middleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::c
     Route::get('/v1/recepcion/ventas/opciones', [VentaProductosRecepcionController::class, 'opciones']);
     Route::get('/v1/recepcion/clientes/{cliente}/ventas', [VentaProductosRecepcionController::class, 'historial'])->whereUuid('cliente');
     Route::post('/v1/recepcion/ventas', [VentaProductosRecepcionController::class, 'store']);
+    Route::get('/v1/cocina/personal', [VentaProductosRecepcionController::class, 'personalCocina']);
+    Route::get('/v1/cocina/cuentas', [VentaProductosRecepcionController::class, 'cuentasCocina']);
     Route::get('/v1/recepcion/ventas/solicitud/{solicitud}', [VentaProductosRecepcionController::class, 'consultarSolicitud'])->whereUuid('solicitud');
     Route::post('/v1/recepcion/ordenes/recuperar', [VentaProductosRecepcionController::class, 'recuperarOrdenes']);
     Route::get('/v1/configuracion/signos-vitales', [ConfiguracionSignosVitalesController::class, 'index']);

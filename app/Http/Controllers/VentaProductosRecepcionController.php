@@ -2,11 +2,12 @@
 
 namespace App\Http\Controllers;
 
-use App\Flows\Autenticacion\AccesoCompartido;
 use App\Flows\Atenciones\SincronizarOrdenVenta;
+use App\Flows\Autenticacion\AccesoCompartido;
 use Illuminate\Database\Connection;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
@@ -97,6 +98,31 @@ class VentaProductosRecepcionController extends Controller
         })]);
     }
 
+    public function personalCocina(Request $request, AccesoCompartido $acceso): JsonResponse
+    {
+        $this->autorizar($request, $acceso);
+        $datos = $request->validate(['buscar' => ['required', 'string', 'min:2', 'max:100']]);
+        $buscar = '%'.mb_strtolower(trim($datos['buscar'])).'%';
+        $personal = $acceso->conexion()->table('usuarios_sistema')->where('estado', 'ACTIVO')->where('tipo_usuario', 'EMPRESA')
+            ->where(fn ($q) => $q->whereRaw("LOWER(nombres || ' ' || COALESCE(apellidos, '')) LIKE ?", [$buscar])
+                ->orWhereRaw('LOWER(usuario) LIKE ?', [$buscar])->orWhere('ci', 'like', $buscar))
+            ->orderBy('nombres')->orderBy('id')->limit(20)->get(['id', 'nombres', 'apellidos', 'usuario', 'ci']);
+
+        return response()->json(['data' => $personal]);
+    }
+
+    public function cuentasCocina(Request $request, AccesoCompartido $acceso): JsonResponse
+    {
+        $admin = $this->autorizar($request, $acceso);
+        $db = $acceso->conexion();
+        $cajas = $this->cajas($db, $request->user()->id, $admin)->pluck('c.id');
+        $cuentas = $db->table('cocina_cuentas as cc')->join('carritos_venta as v', 'v.id', '=', 'cc.venta_id')
+            ->whereIn('v.caja_id', $cajas)->where('v.estado', 'A_CUENTA')->where('cc.saldo', '>', 0)
+            ->orderByDesc('cc.created_at')->paginate(30, ['cc.venta_id', 'cc.usuario_id', 'cc.nombre_personal', 'cc.monto', 'cc.saldo', 'cc.created_at', 'v.codigo']);
+
+        return response()->json($cuentas);
+    }
+
     public function store(Request $request, AccesoCompartido $acceso): JsonResponse
     {
         $admin = $this->autorizar($request, $acceso);
@@ -108,7 +134,10 @@ class VentaProductosRecepcionController extends Controller
             $request->merge(['caja_id' => $asignaciones->first()->caja_id, 'almacen_id' => $asignaciones->first()->almacen_id]);
         }
         $datos = $request->validate([
-            'solicitud_id' => ['required', 'uuid'], 'cliente_id' => ['required', 'uuid'],
+            'solicitud_id' => ['required', 'uuid'], 'cliente_id' => ['required_unless:origen,cocina', 'nullable', 'uuid'],
+            'origen' => ['sometimes', Rule::in(['cocina'])],
+            'a_cuenta' => ['sometimes', 'boolean'],
+            'usuario_deudor_id' => ['required_if:a_cuenta,true', 'nullable', 'uuid'],
             'caja_id' => ['required', 'integer'], 'almacen_id' => ['required', 'integer'],
             'descuento' => ['required', 'numeric', 'min:0', 'decimal:0,2'],
             'detalles' => ['required', 'array', 'min:1', 'max:100'],
@@ -117,19 +146,35 @@ class VentaProductosRecepcionController extends Controller
             'detalles.*.cita_id' => ['sometimes', 'integer', 'min:1', 'distinct'],
             'detalles.*.cantidad' => ['required', 'integer', 'min:1', 'max:100000'],
             'detalles.*.precio_unitario' => ['required', 'numeric', 'min:0', 'decimal:0,2'],
-            'pagos' => ['required', 'array', 'min:1', 'max:10'],
+            'pagos' => ['present', 'array', 'max:10'],
             'pagos.*.metodo' => ['required', Rule::in(['Efectivo', 'QR', 'Tarjeta', 'Transferencia'])],
             'pagos.*.monto' => ['required', 'numeric', 'gt:0', 'decimal:0,2'],
         ]);
+        $aCuenta = (bool) ($datos['a_cuenta'] ?? false);
+        if ($aCuenta && ($datos['origen'] ?? null) !== 'cocina') {
+            throw ValidationException::withMessages(['a_cuenta' => 'La venta a cuenta solo está disponible en Cocina.']);
+        }
+        if ($aCuenta && count($datos['pagos']) > 0) {
+            throw ValidationException::withMessages(['pagos' => 'La venta a cuenta no debe incluir pagos.']);
+        }
+        if (! $aCuenta && count($datos['pagos']) === 0) {
+            throw ValidationException::withMessages(['pagos' => 'Registra el pago de la venta.']);
+        }
         foreach ($datos['detalles'] as $linea) {
+            if (($datos['origen'] ?? null) === 'cocina' && isset($linea['servicio_id'])) {
+                throw ValidationException::withMessages(['detalles' => 'Las ventas de cocina al público general solo admiten productos e insumos.']);
+            }
             if (isset($linea['item_id'], $linea['servicio_id'])) {
                 throw ValidationException::withMessages(['detalles' => 'Cada línea debe corresponder a un producto o a un servicio.']);
             }
         }
         $db = $acceso->conexion();
         $usuarioId = $request->user()->id;
+        if (($datos['origen'] ?? null) === 'cocina') {
+            $datos['cliente_id'] = 'f02bce78-9354-4dce-b8cf-23974c16ee34';
+        }
         $huella = hash('sha256', json_encode($datos, JSON_THROW_ON_ERROR));
-        $venta = $db->transaction(function () use ($db, $datos, $usuarioId, $admin, $huella) {
+        $venta = $db->transaction(function () use ($db, $datos, $usuarioId, $admin, $huella, $aCuenta) {
             $db->table('usuarios_sistema')->where('id', $usuarioId)->lockForUpdate()->first();
             $existente = $db->table('ventas_clinicas_solicitudes')->where('solicitud_id', $datos['solicitud_id'])->first();
             if ($existente) {
@@ -143,6 +188,22 @@ class VentaProductosRecepcionController extends Controller
                 ->where('ac.caja_id', $caja->id)->where('a.id', $datos['almacen_id'])->where('a.activo', true)->where('a.sucursal_id', $caja->sucursal_id)
                 ->when(! $admin, fn ($q) => $q->whereExists(fn ($q) => $q->selectRaw('1')->from('almacen_usuario as au')->whereColumn('au.almacen_id', 'a.id')->where('au.usuario_id', $usuarioId)))->first();
             abort_unless($almacen, 403, 'No tienes acceso al almacén seleccionado.');
+            if ($aCuenta) {
+                $deudor = $db->table('usuarios_sistema')->where('id', $datos['usuario_deudor_id'])
+                    ->where('estado', 'ACTIVO')->where('tipo_usuario', 'EMPRESA')->first();
+                if (! $deudor) {
+                    throw ValidationException::withMessages(['usuario_deudor_id' => 'Selecciona un usuario activo del personal.']);
+                }
+            }
+            if (($datos['origen'] ?? null) === 'cocina') {
+                $db->table('clientes')->insertOrIgnore([
+                    'id' => $datos['cliente_id'],
+                    'nombre_razon_social' => 'Público general - Cocina',
+                    'activo' => true,
+                    'created_at' => now(),
+                    'updated_at' => now(),
+                ]);
+            }
             abort_unless($db->table('clientes')->where('id', $datos['cliente_id'])->exists(), 422, 'Selecciona un paciente vinculado al contable.');
             $lineas = collect($datos['detalles'])->sortBy(fn ($linea) => ($linea['servicio_id'] ?? 0).':'.($linea['item_id'] ?? 0))->values();
             $servicioIds = $lineas->pluck('servicio_id')->filter()->values();
@@ -153,7 +214,7 @@ class VentaProductosRecepcionController extends Controller
             $pacienteId = null;
             if ($servicioIds->isNotEmpty()) {
                 $pacienteId = $db->table('clientes')->where('id', $datos['cliente_id'])->value('paciente_id');
-                abort_unless($pacienteId && \Illuminate\Support\Facades\DB::table('pacientes')->where('id', $pacienteId)->exists(), 422, 'Selecciona un paciente clínico vinculado al cliente.');
+                abort_unless($pacienteId && DB::table('pacientes')->where('id', $pacienteId)->exists(), 422, 'Selecciona un paciente clínico vinculado al cliente.');
             }
             $items = $db->table('items_inventario as i')->join('productos_base as g', 'g.id', '=', 'i.producto_base_id')->join('tipos_inventario as t', 't.id', '=', 'g.tipo_id')
                 ->whereIn('i.id', $lineas->pluck('item_id'))->where('i.estado', 'ACTIVO')->where('g.estado', 'ACTIVO')->where('t.activo', true)->whereIn('t.tipo_base', ['PRODUCTO', 'INSUMO'])
@@ -167,7 +228,7 @@ class VentaProductosRecepcionController extends Controller
                         if (empty($linea['cita_id']) || (int) $linea['cantidad'] !== 1) {
                             throw ValidationException::withMessages(['detalles' => 'Selecciona una consulta agendada por cada servicio de consulta.']);
                         }
-                        $cita = \Illuminate\Support\Facades\DB::table('citas')->where('id', $linea['cita_id'])->where('paciente_id', $pacienteId)
+                        $cita = DB::table('citas')->where('id', $linea['cita_id'])->where('paciente_id', $pacienteId)
                             ->where('servicio_id', $servicio->id)->where('estado', 'por_confirmar')->first();
                         if (! $cita || $db->table('ventas_clinicas_ordenes')->where('cita_id', $linea['cita_id'])->exists()) {
                             throw ValidationException::withMessages(['detalles' => 'La consulta no esta pendiente, no corresponde al paciente o ya tiene una venta.']);
@@ -185,6 +246,7 @@ class VentaProductosRecepcionController extends Controller
                         throw ValidationException::withMessages(['detalles' => 'El precio del servicio cambió. Actualiza el catálogo.']);
                     }
                     $subtotal += (int) round((float) $servicio->precio_venta * 100) * $linea['cantidad'];
+
                     continue;
                 }
                 $item = $items->get($linea['item_id']);
@@ -208,7 +270,7 @@ class VentaProductosRecepcionController extends Controller
                 throw ValidationException::withMessages(['descuento' => 'El descuento supera el total.']);
             }
             $pagado = collect($datos['pagos'])->sum(fn ($p) => (int) round((float) $p['monto'] * 100));
-            if ($pagado < $subtotal - $descuento) {
+            if (! $aCuenta && $pagado < $subtotal - $descuento) {
                 throw ValidationException::withMessages(['pagos' => 'El pago no cubre el total.']);
             }
             $efectivo = collect($datos['pagos'])->where('metodo', 'Efectivo')->sum(fn ($p) => (int) round((float) $p['monto'] * 100));
@@ -221,7 +283,16 @@ class VentaProductosRecepcionController extends Controller
             }
             $ventaId = (string) Str::uuid();
             $ahora = now();
-            $db->table('carritos_venta')->insert(['id' => $ventaId, 'codigo' => $codigo, 'cliente_id' => $datos['cliente_id'], 'usuario_sistema_id' => $usuarioId, 'sucursal_id' => $caja->sucursal_id, 'caja_id' => $caja->id, 'estado' => 'COMPLETADA', 'moneda' => 'BOB', 'subtotal' => $subtotal / 100, 'descuento' => $descuento / 100, 'total' => ($subtotal - $descuento) / 100, 'observaciones' => 'Origen: recepción clínica', 'cobrada_en' => $ahora, 'created_at' => $ahora, 'updated_at' => $ahora]);
+            $db->table('carritos_venta')->insert(['id' => $ventaId, 'codigo' => $codigo, 'cliente_id' => $datos['cliente_id'], 'usuario_sistema_id' => $usuarioId, 'sucursal_id' => $caja->sucursal_id, 'caja_id' => $caja->id, 'estado' => $aCuenta ? 'A_CUENTA' : 'COMPLETADA', 'moneda' => 'BOB', 'subtotal' => $subtotal / 100, 'descuento' => $descuento / 100, 'total' => ($subtotal - $descuento) / 100, 'observaciones' => ($datos['origen'] ?? null) === 'cocina' ? 'Origen: cocina' : 'Origen: recepción clínica', 'cobrada_en' => $aCuenta ? null : $ahora, 'created_at' => $ahora, 'updated_at' => $ahora]);
+            if ($aCuenta) {
+                $db->table('cocina_cuentas')->insert([
+                    'venta_id' => $ventaId, 'usuario_id' => $deudor->id,
+                    'nombre_personal' => trim($deudor->nombres.' '.($deudor->apellidos ?? '')),
+                    'monto' => ($subtotal - $descuento) / 100,
+                    'saldo' => ($subtotal - $descuento) / 100,
+                    'created_at' => $ahora, 'updated_at' => $ahora,
+                ]);
+            }
             foreach ($lineas as $linea) {
                 if (isset($linea['servicio_id'])) {
                     $servicio = $servicios->get($linea['servicio_id']);
@@ -231,6 +302,7 @@ class VentaProductosRecepcionController extends Controller
                     for ($unidad = 1; $unidad <= $linea['cantidad']; $unidad++) {
                         $db->table('ventas_clinicas_ordenes')->insert(['venta_detalle_id' => $detalleId, 'unidad' => $unidad, 'paciente_id' => $pacienteId, 'tipo' => $tipoOrden, 'cita_id' => $linea['cita_id'] ?? null, 'nombre' => $servicio->nombre, 'created_at' => $ahora, 'updated_at' => $ahora]);
                     }
+
                     continue;
                 }
                 $item = $items->get($linea['item_id']);
@@ -256,7 +328,7 @@ class VentaProductosRecepcionController extends Controller
                 }
                 $db->table('carrito_venta_detalles')->insert(['id' => (string) Str::uuid(), 'carrito_venta_id' => $ventaId, 'codigo_item' => 'ITM-'.str_pad((string) $item->id, 6, '0', STR_PAD_LEFT), 'nombre_item' => $item->nombre_comercial, 'tipo_item' => $item->tipo_base === 'INSUMO' ? 'Insumo' : 'Producto', 'cantidad' => $linea['cantidad'], 'precio_unitario' => $item->precio_1, 'descuento' => 0, 'total' => round((float) $item->precio_1 * $linea['cantidad'], 2), 'created_at' => $ahora, 'updated_at' => $ahora]);
             }
-            $db->table('ventas_clinicas_solicitudes')->insert(['solicitud_id' => $datos['solicitud_id'], 'usuario_id' => $usuarioId, 'venta_id' => $ventaId, 'huella' => $huella, 'pagos' => json_encode($datos['pagos'], JSON_THROW_ON_ERROR), 'cambio' => ($pagado - ($subtotal - $descuento)) / 100, 'created_at' => $ahora, 'updated_at' => $ahora]);
+            $db->table('ventas_clinicas_solicitudes')->insert(['solicitud_id' => $datos['solicitud_id'], 'usuario_id' => $usuarioId, 'venta_id' => $ventaId, 'huella' => $huella, 'pagos' => json_encode($datos['pagos'], JSON_THROW_ON_ERROR), 'cambio' => $aCuenta ? 0 : ($pagado - ($subtotal - $descuento)) / 100, 'created_at' => $ahora, 'updated_at' => $ahora]);
 
             return $db->table('carritos_venta')->where('id', $ventaId)->first();
         }, 3);
@@ -270,12 +342,14 @@ class VentaProductosRecepcionController extends Controller
                 $pendiente = true;
             }
         }
+
         return response()->json(['data' => $venta, 'ordenes_pendientes' => $pendiente], 201);
     }
 
     private function tipoEstudio(object $servicio): ?string
     {
         $texto = strtoupper(Str::ascii(implode(' ', [$servicio->tipo_servicio ?? '', $servicio->categoria ?? '', $servicio->nombre])));
+
         return match (true) {
             str_contains($texto, 'ECOCARDIO') => 'ECOCARDIOGRAMA',
             str_contains($texto, 'TOMOGRAF') => 'TOMOGRAFIA',
@@ -303,6 +377,7 @@ class VentaProductosRecepcionController extends Controller
                 $errores++;
             }
         }
+
         return response()->json(['ventas_revisadas' => $ventas->count(), 'pendientes' => $errores]);
     }
 
@@ -314,6 +389,7 @@ class VentaProductosRecepcionController extends Controller
             ->where('s.solicitud_id', $solicitud)->where('s.usuario_id', $request->user()->id)
             ->first(['v.id', 'v.codigo', 'v.estado']);
         abort_unless($venta, 404);
+
         return response()->json(['data' => $venta]);
     }
 }

@@ -18,7 +18,7 @@ class VentaProductosRecepcionTest extends TestCase
         $this->actingAs(new GenericUser(['id' => 'user']));
         $db = DB::connection();
         $tablas = [
-            'usuarios_sistema (id text primary key, nombres text, apellidos text)',
+            'usuarios_sistema (id text primary key, nombres text, apellidos text, usuario text, ci text, estado text, tipo_usuario text)',
             'roles (id text, activo boolean)',
             'rol_usuario (usuario_id text, rol_id text)',
             'rol_sistema (rol_id text, sistema_id text)',
@@ -32,7 +32,7 @@ class VentaProductosRecepcionTest extends TestCase
             'caja_usuario (caja_id integer, usuario_id text)',
             'sucursal_usuario (sucursal_id integer, usuario_id text)',
             'almacen_usuario (almacen_id integer, usuario_id text)',
-            'clientes (id text primary key)',
+            'clientes (id text primary key, nombre_razon_social text, activo boolean, created_at text, updated_at text)',
             'tipos_inventario (id integer primary key, tipo_base text, activo boolean)',
             'productos_base (id integer primary key, tipo_id integer, estado text)',
             'items_inventario (id integer primary key, producto_base_id integer, nombre_comercial text, precio_1 numeric, estado text)',
@@ -42,6 +42,7 @@ class VentaProductosRecepcionTest extends TestCase
             'carrito_venta_detalles (id text primary key, carrito_venta_id text, codigo_item text, nombre_item text, tipo_item text, cantidad numeric, precio_unitario numeric, descuento numeric, total numeric, created_at text, updated_at text)',
             'ventas_clinicas_solicitudes (solicitud_id text primary key, usuario_id text, venta_id text, huella text, pagos text, cambio numeric, created_at text, updated_at text)',
             'ventas_clinicas_salidas (id integer primary key, venta_id text, lote_id integer, almacen_id integer, cantidad numeric, created_at text, updated_at text)',
+            'cocina_cuentas (venta_id text primary key, usuario_id text, nombre_personal text, monto numeric, saldo numeric, created_at text, updated_at text)',
         ];
         foreach ($tablas as $tabla) {
             $db->statement('CREATE TABLE '.$tabla);
@@ -85,6 +86,131 @@ class VentaProductosRecepcionTest extends TestCase
         $this->postJson('/api/v1/recepcion/ventas', $this->datos(4))->assertUnprocessable();
         $this->assertSame(0, DB::table('carritos_venta')->count());
         $this->assertEquals(3, DB::table('existencias_lote')->value('cantidad'));
+    }
+
+    public function test_cocina_cobra_sin_paciente_y_reintento_no_duplica(): void
+    {
+        $datos = $this->datos();
+        unset($datos['cliente_id']);
+        $datos['origen'] = 'cocina';
+
+        $id = $this->postJson('/api/v1/recepcion/ventas', $datos)->assertCreated()->json('data.id');
+        $this->postJson('/api/v1/recepcion/ventas', $datos)->assertCreated()->assertJsonPath('data.id', $id);
+
+        $cliente = DB::table('clientes')->where('nombre_razon_social', 'Público general - Cocina')->sole();
+        $this->assertDatabaseHas('carritos_venta', ['id' => $id, 'cliente_id' => $cliente->id]);
+        $this->assertDatabaseCount('carritos_venta', 1);
+        $this->assertEquals(1, DB::table('existencias_lote')->value('cantidad'));
+    }
+
+    public function test_recepcion_sigue_exigiendo_cliente(): void
+    {
+        $datos = $this->datos();
+        unset($datos['cliente_id']);
+
+        $this->postJson('/api/v1/recepcion/ventas', $datos)->assertUnprocessable()->assertJsonValidationErrors('cliente_id');
+        $this->assertDatabaseCount('carritos_venta', 0);
+    }
+
+    public function test_cocina_rechaza_servicios_sin_paciente(): void
+    {
+        $datos = $this->datos();
+        unset($datos['cliente_id'], $datos['detalles'][0]['item_id']);
+        $datos['origen'] = 'cocina';
+        $datos['detalles'][0]['servicio_id'] = 1;
+
+        $this->postJson('/api/v1/recepcion/ventas', $datos)->assertUnprocessable()->assertJsonValidationErrors('detalles');
+        $this->assertDatabaseCount('carritos_venta', 0);
+        $this->assertDatabaseCount('clientes', 1);
+    }
+
+    private function datosCuentaCocina(): array
+    {
+        DB::table('usuarios_sistema')->insert([
+            'id' => '44444444-4444-4444-8444-444444444444', 'nombres' => 'Ana', 'apellidos' => 'Perez',
+            'usuario' => 'ana', 'ci' => '12345', 'estado' => 'ACTIVO', 'tipo_usuario' => 'EMPRESA',
+        ]);
+        $datos = $this->datos();
+        unset($datos['cliente_id']);
+
+        return [...$datos, 'origen' => 'cocina', 'a_cuenta' => true, 'usuario_deudor_id' => '44444444-4444-4444-8444-444444444444', 'pagos' => []];
+    }
+
+    public function test_cocina_a_cuenta_guarda_deuda_y_descuenta_stock_sin_marcar_pago(): void
+    {
+        $datos = $this->datosCuentaCocina();
+        $id = $this->postJson('/api/v1/recepcion/ventas', $datos)->assertCreated()->assertJsonPath('data.estado', 'A_CUENTA')->json('data.id');
+        $this->postJson('/api/v1/recepcion/ventas', $datos)->assertCreated()->assertJsonPath('data.id', $id);
+
+        $this->assertDatabaseHas('cocina_cuentas', ['venta_id' => $id, 'usuario_id' => $datos['usuario_deudor_id'], 'nombre_personal' => 'Ana Perez', 'monto' => 10, 'saldo' => 10]);
+        $this->assertDatabaseHas('carritos_venta', ['id' => $id, 'estado' => 'A_CUENTA', 'cobrada_en' => null]);
+        $this->assertDatabaseHas('ventas_clinicas_solicitudes', ['venta_id' => $id, 'pagos' => '[]', 'cambio' => 0]);
+        $this->assertDatabaseCount('cocina_cuentas', 1);
+        $this->assertDatabaseCount('carritos_venta', 1);
+        $this->assertEquals(1, DB::table('existencias_lote')->value('cantidad'));
+        $this->getJson('/api/v1/cocina/cuentas')->assertOk()->assertJsonPath('data.0.usuario_id', $datos['usuario_deudor_id'])->assertJsonCount(1, 'data');
+    }
+
+    public function test_cuenta_cocina_requiere_personal_y_no_permite_pagos(): void
+    {
+        $datos = $this->datosCuentaCocina();
+        unset($datos['usuario_deudor_id']);
+        $this->postJson('/api/v1/recepcion/ventas', $datos)->assertUnprocessable()->assertJsonValidationErrors('usuario_deudor_id');
+
+        $datos['usuario_deudor_id'] = '44444444-4444-4444-8444-444444444444';
+        $datos['pagos'] = [['metodo' => 'Efectivo', 'monto' => 10]];
+        $this->postJson('/api/v1/recepcion/ventas', $datos)->assertUnprocessable()->assertJsonValidationErrors('pagos');
+        $this->assertDatabaseCount('cocina_cuentas', 0);
+        $this->assertDatabaseCount('carritos_venta', 0);
+    }
+
+    public function test_no_admite_deuda_a_usuario_inactivo_o_paciente(): void
+    {
+        $datos = $this->datosCuentaCocina();
+        foreach ([['estado' => 'INACTIVO', 'tipo_usuario' => 'EMPRESA'], ['estado' => 'ACTIVO', 'tipo_usuario' => 'PACIENTE']] as $estado) {
+            DB::table('usuarios_sistema')->where('id', $datos['usuario_deudor_id'])->update($estado);
+            $this->postJson('/api/v1/recepcion/ventas', $datos)->assertUnprocessable()->assertJsonValidationErrors('usuario_deudor_id');
+        }
+        $this->assertDatabaseCount('cocina_cuentas', 0);
+        $this->assertDatabaseCount('carritos_venta', 0);
+        $this->assertEquals(3, DB::table('existencias_lote')->value('cantidad'));
+    }
+
+    public function test_venta_fuera_de_cocina_no_puede_quedar_a_cuenta(): void
+    {
+        $datos = $this->datosCuentaCocina();
+        unset($datos['origen']);
+        $datos['cliente_id'] = $this->datos()['cliente_id'];
+        $this->postJson('/api/v1/recepcion/ventas', $datos)->assertUnprocessable()->assertJsonValidationErrors('a_cuenta');
+        $this->assertDatabaseCount('carritos_venta', 0);
+    }
+
+    public function test_venta_pagada_sin_pago_se_rechaza(): void
+    {
+        $datos = $this->datos();
+        $datos['pagos'] = [];
+        $this->postJson('/api/v1/recepcion/ventas', $datos)->assertUnprocessable()->assertJsonValidationErrors('pagos');
+        $this->assertDatabaseCount('carritos_venta', 0);
+    }
+
+    public function test_busqueda_cocina_devuelve_solo_personal_activo_y_campos_publicos(): void
+    {
+        $datos = $this->datosCuentaCocina();
+        $this->getJson('/api/v1/cocina/personal?buscar=ana')->assertOk()->assertExactJson(['data' => [[
+            'id' => $datos['usuario_deudor_id'], 'nombres' => 'Ana', 'apellidos' => 'Perez', 'usuario' => 'ana', 'ci' => '12345',
+        ]]]);
+        DB::table('usuarios_sistema')->where('id', $datos['usuario_deudor_id'])->update(['estado' => 'INACTIVO']);
+        $this->getJson('/api/v1/cocina/personal?buscar=ana')->assertOk()->assertJsonCount(0, 'data');
+    }
+
+    public function test_personal_y_cuentas_cocina_requieren_permiso_de_ventas(): void
+    {
+        $acceso = \Mockery::mock(AccesoCompartido::class);
+        $acceso->shouldReceive('conexion')->andReturn(DB::connection());
+        $acceso->shouldReceive('esAdministrador')->andReturn(false);
+        $this->app->instance(AccesoCompartido::class, $acceso);
+        $this->getJson('/api/v1/cocina/personal?buscar=ana')->assertForbidden();
+        $this->getJson('/api/v1/cocina/cuentas')->assertForbidden();
     }
 
     public function test_rechaza_un_precio_desactualizado(): void
@@ -222,6 +348,7 @@ class VentaProductosRecepcionTest extends TestCase
         $this->postJson('/api/v1/recepcion/ventas', $datos)->assertCreated()->assertJsonPath('ordenes_pendientes', false);
         $this->assertDatabaseCount('carritos_venta', 2);
     }
+
     public function test_cobro_de_consulta_confirma_cita_y_evitar_doble_venta(): void
     {
         $db = DB::connection();
@@ -253,5 +380,4 @@ class VentaProductosRecepcionTest extends TestCase
         $this->postJson('/api/v1/recepcion/ventas', $datos)->assertUnprocessable();
         $this->assertDatabaseCount('carritos_venta', 1);
     }
-
 }
