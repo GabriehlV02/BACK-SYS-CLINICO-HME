@@ -165,6 +165,7 @@ class EmergenciasController
     {
         $this->buscar($emergencia);
         $registro = DB::table('emergencia_documentacion')->where('emergencia_id', $emergencia)->first();
+
         return response()->json(['anamnesis' => $registro ? json_decode($registro->anamnesis, true) : null, 'revision' => $registro ? json_decode($registro->revision, true) : null]);
     }
 
@@ -180,20 +181,27 @@ class EmergenciasController
             'datos.fotos.*.nombre' => ['required_with:datos.fotos', 'string', 'max:255'],
             'datos.fotos.*.url' => ['required_with:datos.fotos', 'string', 'max:1066700', 'regex:/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+\/=]+$/'],
         ];
-        if ($request->input('seccion') === 'revision') $reglas['datos.*'] = ['string', 'max:5000'];
+        if ($request->input('seccion') === 'revision') {
+            $reglas['datos.*'] = ['string', 'max:5000'];
+        }
         $datos = $request->validate($reglas);
         if ($datos['seccion'] === 'revision') {
             foreach ($datos['datos'] as $clave => $valor) {
                 abort_unless(is_string($clave) && preg_match('/^[a-z]{1,30}$/', $clave) && is_string($valor) && mb_strlen($valor) <= 5000, 422, 'Revisión por sistemas inválida.');
             }
         }
+
         return DB::transaction(function () use ($emergencia, $datos): JsonResponse {
             DB::table('emergencias')->where('id', $emergencia)->lockForUpdate()->first() ?? abort(404);
             abort_if($this->buscar($emergencia)->finalizada_en, 422, 'La atención ya fue finalizada.');
             $columna = $datos['seccion'];
             $existe = DB::table('emergencia_documentacion')->where('emergencia_id', $emergencia)->exists();
-            if ($existe) DB::table('emergencia_documentacion')->where('emergencia_id', $emergencia)->update([$columna => json_encode($datos['datos'], JSON_THROW_ON_ERROR), 'updated_at' => now()]);
-            else DB::table('emergencia_documentacion')->insert(['emergencia_id' => $emergencia, $columna => json_encode($datos['datos'], JSON_THROW_ON_ERROR), 'created_at' => now(), 'updated_at' => now()]);
+            if ($existe) {
+                DB::table('emergencia_documentacion')->where('emergencia_id', $emergencia)->update([$columna => json_encode($datos['datos'], JSON_THROW_ON_ERROR), 'updated_at' => now()]);
+            } else {
+                DB::table('emergencia_documentacion')->insert(['emergencia_id' => $emergencia, $columna => json_encode($datos['datos'], JSON_THROW_ON_ERROR), 'created_at' => now(), 'updated_at' => now()]);
+            }
+
             return response()->json(['message' => 'Documentación guardada.']);
         });
     }
@@ -269,12 +277,14 @@ class EmergenciasController
             $indice = collect($ordenes)->search(fn (array $orden): bool => ($orden['id'] ?? null) === $datos['ordenId']);
             abort_if($indice === false, 404, 'No se encontró la indicación.');
             $orden = $ordenes[$indice];
-            if (collect($orden['aplicaciones'] ?? [])->contains(fn (array $aplicacion): bool => ($aplicacion['consumoId'] ?? null) === $datos['registroId'])) return $ingreso;
+            if (collect($orden['aplicaciones'] ?? [])->contains(fn (array $aplicacion): bool => ($aplicacion['consumoId'] ?? null) === $datos['registroId'])) {
+                return $ingreso;
+            }
             abort_if(($orden['revision'] ?? 0) !== $datos['revision'], 409, 'La indicación cambió. Actualiza antes de aplicarla.');
             abort_if(($orden['estado'] ?? '') === 'cancelada', 422, 'La indicación está suspendida.');
             abort_if(! empty($orden['itemId']) && $orden['itemId'] !== $datos['itemId'], 422, 'El ítem no corresponde a la indicación.');
             $porHora = (bool) ($orden['porHora'] ?? false);
-            abort_if($porHora && ! preg_match('/^(hora|horas|hr|hrs)$/i', trim((string) ($item['unidad'] ?? ''))), 422, 'El ítem no tiene tarifa por hora.');
+            $this->validarModalidadCobro($item, $porHora);
             $fecha = now()->toIso8601String();
             $ingreso['consumos'][] = [...$item, 'itemId' => $item['id'], 'registroId' => $datos['registroId'], 'ordenId' => $datos['ordenId'],
                 'cantidad' => (float) $datos['cantidad'], 'porHora' => $porHora, 'inicio' => $fecha, 'fin' => null];
@@ -306,6 +316,7 @@ class EmergenciasController
             $item = collect($catalogo->obtener())->firstWhere('id', $datos['itemId']);
             abort_unless($item && in_array($item['tipo'], ['insumo', 'producto'], true), 422, 'El insumo no está disponible en el catálogo.');
             abort_unless(! empty($datos['cantidad']), 422, 'La cantidad del insumo es obligatoria.');
+
             return $this->registrarConsumoInventario($request, $emergencia, $datos, $item, $acceso);
         }
 
@@ -336,6 +347,7 @@ class EmergenciasController
             }, 3);
             $db->table('clinico_consumos_inventario')->where('id', $operacion->id)->whereNull('sincronizado_en')->update(['sincronizado_en' => now(), 'updated_at' => now()]);
         }
+
         return response()->json(['recuperados' => $pendientes->count()]);
     }
 
@@ -360,6 +372,7 @@ class EmergenciasController
                 $existente = $db->table('clinico_consumos_inventario')->where('id', $datos['solicitudId'])->first();
                 if ($existente) {
                     abort_unless(hash_equals($existente->huella, $huella), 409, 'El registro ya existe con otros datos; conserva los valores originales al reintentar.');
+
                     return $existente;
                 }
                 $restante = (int) round((float) $datos['cantidad'] * 1000);
@@ -371,13 +384,19 @@ class EmergenciasController
                 $movimientos = [];
                 foreach ($lotes as $lote) {
                     $cantidad = min($restante, (int) round((float) $lote->cantidad * 1000));
-                    if ($cantidad <= 0) continue;
+                    if ($cantidad <= 0) {
+                        continue;
+                    }
                     $db->table('existencias_lote')->where('id', $lote->id)->decrement('cantidad', $cantidad / 1000, ['updated_at' => now()]);
                     $movimientos[] = ['lote_id' => $lote->lote_id, 'cantidad' => $cantidad / 1000];
                     $restante -= $cantidad;
-                    if ($restante === 0) break;
+                    if ($restante === 0) {
+                        break;
+                    }
                 }
-                if ($restante > 0) throw ValidationException::withMessages(['cantidad' => 'No hay stock disponible y vigente suficiente en el almacén seleccionado.']);
+                if ($restante > 0) {
+                    throw ValidationException::withMessages(['cantidad' => 'No hay stock disponible y vigente suficiente en el almacén seleccionado.']);
+                }
                 $fecha = now()->toIso8601String();
                 $usuario = trim(($request->user()->nombres ?? '').' '.($request->user()->apellidos ?? '')) ?: 'Enfermería';
                 $registro = ['id' => $datos['solicitudId'], 'tipo' => 'insumo', 'detalle' => $item['nombre'], 'cantidad' => (float) $datos['cantidad'],
@@ -388,11 +407,14 @@ class EmergenciasController
                     'usuario_id' => $usuarioId, 'almacen_id' => $almacenId, 'item_id' => $itemId, 'cantidad' => $datos['cantidad'],
                     'huella' => $huella, 'datos_clinicos' => json_encode(['registro' => $registro, 'consumo' => $consumo], JSON_THROW_ON_ERROR),
                     'lotes' => json_encode($movimientos, JSON_THROW_ON_ERROR), 'created_at' => now(), 'updated_at' => now()]);
+
                 return $db->table('clinico_consumos_inventario')->where('id', $datos['solicitudId'])->first();
             }, 3);
+
             return $this->incorporarConsumoInventario($emergencia, $operacion);
         }, 3);
         $db->table('clinico_consumos_inventario')->where('id', $datos['solicitudId'])->whereNull('sincronizado_en')->update(['sincronizado_en' => now(), 'updated_at' => now()]);
+
         return $resultado;
     }
 
@@ -409,6 +431,7 @@ class EmergenciasController
             $this->sincronizarCargos($emergencia, $ingreso['consumos']);
             DB::table('emergencias')->where('id', $emergencia)->update(['datos_ingreso' => json_encode($ingreso, JSON_THROW_ON_ERROR), 'updated_at' => now()]);
         }
+
         return response()->json($this->presentar($this->buscar($emergencia)));
     }
 
@@ -418,7 +441,7 @@ class EmergenciasController
         abort_if($this->buscar($emergencia)->finalizada_en, 422, 'La atención ya fue finalizada.');
         $item = collect($catalogo->obtener())->firstWhere('id', $datos['itemId']);
         abort_unless($item, 422, 'El servicio seleccionado ya no está disponible en el catálogo.');
-        abort_if($datos['porHora'] && ! preg_match('/^(hora|horas|hr|hrs)$/i', trim((string) $item['unidad'])), 422, 'Este ítem no tiene tarifa por hora.');
+        $this->validarModalidadCobro($item, $datos['porHora']);
         $consumo = [...$item, 'itemId' => $item['id'], 'registroId' => $datos['registroId'], 'cantidad' => (float) ($datos['cantidad'] ?? 1), 'porHora' => $datos['porHora'], 'inicio' => now()->toIso8601String(), 'fin' => null];
         if (! empty($datos['ordenId'])) {
             $consumo['ordenId'] = $datos['ordenId'];
@@ -453,6 +476,18 @@ class EmergenciasController
         });
     }
 
+    /** @param array{modalidadCobro?: ?string, unidad?: ?string} $item */
+    private function validarModalidadCobro(array $item, bool $porHora): void
+    {
+        $modalidad = $item['modalidadCobro'] ?? null;
+        if ($modalidad !== null) {
+            abort_unless(in_array($modalidad, ['POR_HORA', 'USO_UNICO'], true) && $porHora === ($modalidad === 'POR_HORA'), 422, 'La modalidad de cobro debe coincidir con la configurada para el equipo.');
+
+            return;
+        }
+        abort_if($porHora && ! preg_match('/^(hora|horas|hr|hrs)$/i', trim((string) ($item['unidad'] ?? ''))), 422, 'Este ítem no tiene tarifa por hora.');
+    }
+
     public function finalizarConsumo(Request $request, string $emergencia): JsonResponse
     {
         $datos = $request->validate(['registroId' => ['required', 'uuid']]);
@@ -477,7 +512,9 @@ class EmergenciasController
             if ($ordenId) {
                 $ingreso['ordenes'] ??= [];
                 foreach ($ingreso['ordenes'] as &$orden) {
-                    if (($orden['id'] ?? null) === $ordenId) $orden['estado'] = 'aplicada';
+                    if (($orden['id'] ?? null) === $ordenId) {
+                        $orden['estado'] = 'aplicada';
+                    }
                 }
                 unset($orden);
             }
@@ -607,6 +644,7 @@ class EmergenciasController
         foreach ($identidad as $campo => $valor) {
             if ($valor === null) {
                 $identidad[$campo] = '';
+
                 continue;
             }
             if (! is_string($valor) || mb_strlen($valor) > ($campo === 'observaciones' ? 500 : 200)) {
@@ -731,7 +769,9 @@ class EmergenciasController
         foreach ($consumos as $consumo) {
             $registroId = $consumo['registroId'] ?? null;
             $itemId = $consumo['itemId'] ?? $consumo['id'] ?? null;
-            if (! $registroId || ! $itemId) continue;
+            if (! $registroId || ! $itemId) {
+                continue;
+            }
             $ids[] = $registroId;
             $query = DB::table('cargos_atencion_emergencia')->where('cuenta_id', $cuentaId)->where('registro_id', $registroId);
             $datos = ['item_id' => $itemId, 'datos' => json_encode($consumo), 'vigente' => true, 'updated_at' => now()];
