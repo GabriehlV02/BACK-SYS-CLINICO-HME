@@ -98,6 +98,7 @@ Route::middleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::c
     Route::get('/v1/profesionales', ProfesionalesCompartidosController::class);
     Route::get('/v1/profesionales/{profesional}/horarios', HorariosConsultaController::class)->whereUuid('profesional');
     Route::get('/v1/diagnosticos', [DiagnosticosController::class, 'index']);
+    Route::get('/v1/citas/registro-atencion', [CitasController::class, 'registroAtencion']);
     Route::get('/v1/citas/{cita}/atencion', [AtencionConsultaController::class, 'show'])->whereNumber('cita');
     Route::post('/v1/citas/{cita}/atencion/iniciar', [AtencionConsultaController::class, 'iniciar'])->whereNumber('cita');
     Route::get('/v1/citas/{cita}/historial', [AtencionConsultaController::class, 'historial'])->whereNumber('cita');

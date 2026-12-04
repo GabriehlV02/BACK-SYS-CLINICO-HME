@@ -16,6 +16,40 @@ use Illuminate\Validation\ValidationException;
 
 class CitasController extends Controller
 {
+    public function registroAtencion(Request $request, AccesoCompartido $acceso): JsonResponse
+    {
+        $usuarioId = $request->user()->id;
+        $administrador = $acceso->esAdministrador($usuarioId);
+        $profesionalId = null;
+        $puedeVerDetalle = $administrador;
+        if (! $administrador) {
+            $permisos = $acceso->permisos($usuarioId);
+            $profesionalId = DB::connection('usuarios')->table('profesionales')
+                ->where('usuario_id', $usuarioId)->where('activo', true)->where('tipo', 'Médico/a')->value('id');
+            $consultaClinica = in_array('CONSULTAS_ATENDER', $permisos, true) || in_array('CONSULTORIO_VER', $permisos, true);
+            abort_unless(in_array('SIGNOS_VITALES_REGISTRAR', $permisos, true) || ($profesionalId && $consultaClinica), 403);
+            $puedeVerDetalle = (bool) $profesionalId && $consultaClinica;
+        }
+
+        $registros = DB::table('atenciones_consulta as a')
+            ->join('citas as c', 'c.id', '=', 'a.cita_id')
+            ->join('pacientes as p', 'p.id', '=', 'c.paciente_id')
+            ->whereNotNull('a.finalizada_en')
+            ->when(! $administrador && $profesionalId, fn (Builder $consulta) => $consulta->where('c.profesional_id', $profesionalId))
+            ->select(['c.id', 'c.paciente_id', 'c.doctor', 'c.especialidad', 'c.consultorio', 'c.fecha', 'c.hora', 'c.tipo', 'p.nombres', 'p.apellido_paterno', 'p.apellido_materno', 'p.ci', 'a.created_at as iniciada_en', 'a.finalizada_en', 'a.contenido->motivo as motivo_consulta'])
+            ->orderByDesc('c.fecha')->orderByDesc('c.hora')->orderByDesc('c.id')->paginate(100);
+        $registros->through(fn (object $registro): array => [
+            'id' => (string) $registro->id, 'pacienteId' => $registro->paciente_id,
+            'paciente' => trim($registro->nombres.' '.$registro->apellido_paterno.' '.$registro->apellido_materno), 'ci' => $registro->ci,
+            'doctor' => $registro->doctor, 'especialidad' => $registro->especialidad, 'consultorio' => $registro->consultorio,
+            'fecha' => $registro->fecha, 'hora' => $registro->hora, 'tipo' => $registro->tipo,
+            'motivoConsulta' => $registro->motivo_consulta ?? '', 'atencionIniciadaEn' => $registro->iniciada_en,
+            'atencionFinalizadaEn' => $registro->finalizada_en, 'puedeVerDetalle' => $puedeVerDetalle,
+        ]);
+
+        return response()->json($registros)->header('Cache-Control', 'private, no-store');
+    }
+
     public function index(Request $request, AccesoCompartido $acceso): JsonResponse
     {
         $consulta = $this->consulta();

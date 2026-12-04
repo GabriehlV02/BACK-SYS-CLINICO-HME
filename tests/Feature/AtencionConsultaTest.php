@@ -16,10 +16,81 @@ class AtencionConsultaTest extends TestCase
 
     public function test_atencion_exige_sesion(): void
     {
+        $this->getJson('/api/v1/citas/registro-atencion')->assertUnauthorized();
         $this->postJson('/api/v1/citas/1/atencion/iniciar')->assertUnauthorized();
         $this->getJson('/api/v1/citas/1/atencion')->assertUnauthorized();
         $this->putJson('/api/v1/citas/1/atencion', [])->assertUnauthorized();
         $this->getJson('/api/v1/citas/1/historial')->assertUnauthorized();
+    }
+
+    private function prepararRegistroDeAtencion(): array
+    {
+        $this->travelTo(Carbon::parse('2026-12-04 10:00', 'America/La_Paz'));
+        $medico = $this->prepararAgendaDePrueba('Medico', 'Uno');
+        $otro = $this->prepararAgendaDePrueba('Medico', 'Dos');
+        $this->withoutMiddleware(VerificarSesionCompartida::class);
+        $this->actingAs(new GenericUser(['id' => '00000000-0000-4000-8000-000000000001']));
+        $paciente = $this->postJson('/api/v1/pacientes', ['nombres' => 'Prueba', 'apellido_paterno' => 'Registro', 'apellido_materno' => 'Atencion', 'ci' => 'REGISTRO-QA', 'fecha_nacimiento' => '1990-01-01', 'genero' => 'Femenino', 'pais' => 'Bolivia', 'departamento' => 'Cochabamba', 'como_se_entero' => 'Otro'])->assertCreated()->json('data.id');
+        $ids = [];
+        foreach ([[$medico, '2026-11-10', true], [$otro, '2026-12-03', true], [$medico, '2026-12-04', false]] as [$profesional, $fecha, $finalizada]) {
+            $id = DB::table('citas')->insertGetId(['paciente_id' => $paciente, 'profesional_id' => $profesional, 'doctor' => $profesional === $medico ? 'Medico Uno' : 'Medico Dos', 'especialidad' => 'General', 'consultorio' => 'Consultorio QA', 'fecha' => $fecha, 'hora' => '09:00', 'estado' => 'confirmada', 'created_at' => now(), 'updated_at' => now()]);
+            DB::table('atenciones_consulta')->insert(['cita_id' => $id, 'registrado_por' => auth()->id(), 'contenido' => json_encode(['motivo' => 'Control historico', 'notas' => 'Detalle privado']), 'version' => 1, 'finalizada_en' => $finalizada ? now() : null, 'created_at' => now(), 'updated_at' => now()]);
+            $ids[] = $id;
+        }
+
+        return [...$ids, $medico, $otro];
+    }
+
+    public function test_registro_de_atencion_muestra_finalizadas_de_todas_las_fechas_sin_borradores(): void
+    {
+        [$anterior, $ayer] = $this->prepararRegistroDeAtencion();
+        $this->mock(AccesoCompartido::class, fn ($mock) => $mock->shouldReceive('esAdministrador')->andReturnTrue());
+
+        $respuesta = $this->getJson('/api/v1/citas/registro-atencion')->assertOk()->assertJsonCount(2, 'data')
+            ->assertJsonPath('data.0.id', (string) $ayer)->assertJsonPath('data.1.id', (string) $anterior)
+            ->assertJsonPath('data.1.fecha', '2026-11-10')->assertJsonPath('data.1.motivoConsulta', 'Control historico')
+            ->assertJsonPath('data.0.puedeVerDetalle', true)->assertJsonMissingPath('data.0.contenido');
+        $this->assertSame(2, $respuesta->json('total'));
+    }
+
+    public function test_enfermeria_consulta_el_registro_operativo_sin_recibir_notas_clinicas(): void
+    {
+        [$cita] = $this->prepararRegistroDeAtencion();
+        $this->mock(AccesoCompartido::class, function ($mock): void {
+            $mock->shouldReceive('esAdministrador')->andReturnFalse();
+            $mock->shouldReceive('permisos')->andReturn(['SIGNOS_VITALES_REGISTRAR']);
+        });
+
+        $this->getJson('/api/v1/citas/registro-atencion')->assertOk()->assertJsonCount(2, 'data')
+            ->assertJsonPath('data.0.puedeVerDetalle', false)->assertJsonMissingPath('data.0.notas')
+            ->assertJsonMissingPath('data.0.contenido');
+        $this->getJson('/api/v1/citas/'.$cita.'/atencion')->assertForbidden();
+    }
+
+    public function test_medico_solo_recibe_sus_atenciones_aunque_solicite_otro_profesional(): void
+    {
+        [$cita, $ajena, $borrador, $medico, $otro] = $this->prepararRegistroDeAtencion();
+        $usuario = DB::connection('usuarios')->table('profesionales')->where('id', $medico)->value('usuario_id');
+        $this->actingAs(new GenericUser(['id' => $usuario]));
+        $this->mock(AccesoCompartido::class, function ($mock): void {
+            $mock->shouldReceive('esAdministrador')->andReturnFalse();
+            $mock->shouldReceive('permisos')->andReturn(['CONSULTORIO_VER']);
+        });
+
+        $this->getJson('/api/v1/citas/registro-atencion?medico='.$otro)->assertOk()->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.id', (string) $cita)->assertJsonPath('data.0.puedeVerDetalle', true);
+        $this->getJson('/api/v1/citas/'.$ajena.'/atencion')->assertForbidden();
+    }
+
+    public function test_registro_rechaza_usuarios_sin_permiso_de_atencion(): void
+    {
+        $this->prepararRegistroDeAtencion();
+        $this->mock(AccesoCompartido::class, function ($mock): void {
+            $mock->shouldReceive('esAdministrador')->andReturnFalse();
+            $mock->shouldReceive('permisos')->andReturn([]);
+        });
+
+        $this->getJson('/api/v1/citas/registro-atencion')->assertForbidden();
     }
 
     public function test_guarda_atencion_de_la_cita_y_protege_contra_cambios_concurrentes(): void
