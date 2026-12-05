@@ -8,6 +8,7 @@ use App\Flows\Autenticacion\Http\SesionCompartidaController;
 use App\Flows\Autenticacion\Http\SolicitarRecuperacionContrasenaController;
 use App\Flows\Emergencias\Http\CuentasContablesController;
 use App\Flows\Emergencias\Http\EmergenciasController;
+use App\Flows\Emergencias\Http\SolicitudesEstudiosEmergenciaController;
 use App\Flows\Farmacia\Http\CatalogoCompartidoController;
 use App\Flows\Farmacia\Http\FarmaciaAlmacenController;
 use App\Flows\Farmacia\Http\FarmaciaInventariosController;
@@ -138,6 +139,10 @@ Route::middleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::c
         Route::get('/', 'index');
         Route::post('/', 'store');
         Route::get('/catalogo', 'catalogo');
+        Route::get('/solicitudes-estudios', [SolicitudesEstudiosEmergenciaController::class, 'index']);
+        Route::post('/solicitudes-estudios/{solicitud}/recibir', [SolicitudesEstudiosEmergenciaController::class, 'recibir'])->whereUuid('solicitud');
+        Route::get('/procedimientos', 'procedimientos');
+        Route::post('/{emergencia}/procedimientos', 'cargarProcedimiento')->whereUuid('emergencia');
         Route::post('/{emergencia}/evaluacion', 'evaluacion');
         Route::get('/{emergencia}/diagnosticos', 'diagnosticos');
         Route::post('/{emergencia}/diagnosticos', 'guardarDiagnostico');
@@ -146,6 +151,7 @@ Route::middleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::c
         Route::post('/{emergencia}/evaluacion/{evaluacion}/editar', 'editarEvaluacion');
         Route::post('/{emergencia}/orden', 'orden');
         Route::post('/{emergencia}/aplicar-orden', 'aplicarOrden');
+        Route::post('/{emergencia}/cancelar-orden', 'cancelarOrden');
         Route::post('/{emergencia}/uso-enfermeria', 'usoEnfermeria');
         Route::post('/recuperar-consumos-inventario', 'recuperarConsumosInventario');
         Route::post('/{emergencia}/consumos', 'consumo');

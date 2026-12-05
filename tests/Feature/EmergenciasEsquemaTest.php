@@ -234,7 +234,7 @@ class EmergenciasEsquemaTest extends TestCase
         ]);
         $this->actingAs(new GenericUser(['id' => '11111111-1111-4111-8111-111111111111', 'nombres' => 'Personal', 'apellidos' => 'Prueba']));
         $id = $this->postJson('/api/emergencias', ['cubiculo' => '6'])->assertCreated()->json('id');
-        $orden = $this->postJson("/api/emergencias/{$id}/orden", ['tipo' => 'laboratorio', 'titulo' => 'Laboratorio', 'itemId' => 'servicio-1'])->assertOk()->json('ordenes.0.id');
+        $orden = $this->postJson("/api/emergencias/{$id}/orden", ['tipo' => 'servicio', 'titulo' => 'Servicio de prueba', 'itemId' => 'servicio-1'])->assertOk()->json('ordenes.0.id');
         $aplicacion = ['ordenId' => $orden, 'revision' => 1, 'registroId' => '22222222-2222-4222-8222-222222222222', 'itemId' => 'servicio-1', 'cantidad' => 2];
         $this->postJson("/api/emergencias/{$id}/aplicar-orden", $aplicacion)->assertOk()->assertJsonCount(1, 'consumos')->assertJsonPath('ordenes.0.estado', 'aplicada');
         $this->postJson("/api/emergencias/{$id}/aplicar-orden", $aplicacion)->assertOk()->assertJsonCount(1, 'consumos');

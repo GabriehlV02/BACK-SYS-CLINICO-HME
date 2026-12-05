@@ -3,6 +3,7 @@
 namespace App\Flows\Emergencias\Http;
 
 use App\Flows\Autenticacion\AccesoCompartido;
+use App\Flows\Emergencias\ProcedimientosInventario;
 use App\Flows\Farmacia\CatalogoCompartido;
 use App\Flows\Pacientes\Models\Paciente;
 use Carbon\Carbon;
@@ -240,22 +241,55 @@ class EmergenciasController
     public function orden(Request $request, string $emergencia): JsonResponse
     {
         $datos = $request->validate([
+            'id' => ['nullable', 'uuid'],
             'tipo' => ['required', Rule::in(['medicamento', 'servicio', 'laboratorio', 'imagenologia', 'internacion', 'cuidado'])],
             'titulo' => ['required', 'string', 'max:200'],
             'indicaciones' => ['nullable', 'string', 'max:5000'],
             'dosis' => ['nullable', 'string', 'max:200'], 'via' => ['nullable', 'string', 'max:200'],
             'frecuencia' => ['nullable', 'string', 'max:200'], 'duracion' => ['nullable', 'string', 'max:200'],
             'itemId' => ['nullable', 'string', 'max:100'], 'porHora' => ['nullable', 'boolean'],
+            'estudios' => ['sometimes', 'array', 'max:30'],
+            'estudios.*' => ['array:id,nombre,tipo,contraste,regiones'],
+            'estudios.*.id' => ['sometimes', 'string', 'max:100'],
+            'estudios.*.nombre' => ['sometimes', 'string', 'max:200'],
+            'estudios.*.tipo' => ['sometimes', 'string', 'max:100'],
+            'estudios.*.contraste' => ['sometimes', 'string', 'max:100'],
+            'estudios.*.regiones' => ['sometimes', 'array', 'max:30'],
+            'estudios.*.regiones.*' => ['string', 'max:150'],
         ]);
         $usuario = $request->user();
+        if (in_array($datos['tipo'], ['medicamento', 'laboratorio', 'imagenologia'], true)) {
+            app(AccesoCompartido::class)->exigir($usuario->id, 'CONSULTAS_ATENDER');
+        }
         $roles = app(AccesoCompartido::class)->roles((string) $usuario->id)->get(['r.codigo', 'r.nombre']);
         $esMedico = $roles->contains(fn (object $rol): bool => str_contains(mb_strtolower($rol->codigo.' '.$rol->nombre), 'medic') || str_contains(mb_strtolower($rol->codigo.' '.$rol->nombre), 'médic'));
         abort_if($datos['tipo'] === 'internacion' && ! $esMedico, 403, 'Solo un médico puede emitir una orden de hospitalización o internación.');
         abort_if($this->buscar($emergencia)->finalizada_en, 422, 'La atención ya fue finalizada; no se pueden registrar órdenes.');
 
-        return $this->actualizar($emergencia, function (array $ingreso) use ($datos, $usuario, $esMedico): array {
+        return $this->actualizar($emergencia, function (array $ingreso) use ($datos, $usuario, $esMedico, $emergencia): array {
             $ordenes = $ingreso['ordenes'] ?? [];
-            $ordenes[] = [...$datos, 'id' => (string) Str::uuid(), 'revision' => 1, 'fecha' => now()->toIso8601String(), 'usuario' => trim(($usuario->nombres ?? '').' '.($usuario->apellidos ?? '')) ?: 'Profesional de turno', 'autorId' => $usuario->id, 'autorTipo' => $esMedico ? 'medico' : 'otro', 'estado' => 'pendiente', 'aplicaciones' => [], 'historial' => []];
+            $id = $datos['id'] ?? (string) Str::uuid();
+            $contenido = $datos;
+            unset($contenido['id']);
+            $huella = hash('sha256', json_encode($contenido, JSON_THROW_ON_ERROR));
+            $existente = collect($ordenes)->firstWhere('id', $id);
+            if ($existente) {
+                abort_unless(($existente['autorId'] ?? null) === $usuario->id && hash_equals($existente['huellaSolicitud'] ?? '', $huella), 409, 'La solicitud ya existe con otros datos.');
+
+                return $ingreso;
+            }
+            $ordenes[] = [...$datos, 'id' => $id, 'huellaSolicitud' => $huella, 'revision' => 1, 'fecha' => now()->toIso8601String(), 'usuario' => trim(($usuario->nombres ?? '').' '.($usuario->apellidos ?? '')) ?: 'Profesional de turno', 'autorId' => $usuario->id, 'autorTipo' => $esMedico ? 'medico' : 'otro', 'estado' => 'pendiente', 'aplicaciones' => [], 'historial' => []];
+            if (in_array($datos['tipo'], ['laboratorio', 'imagenologia'], true)) {
+                $indice = array_key_last($ordenes);
+                $ordenes[$indice]['areaDestino'] = $datos['tipo'];
+                $ordenes[$indice]['estadoSolicitud'] = 'pendiente';
+                DB::table('solicitudes_estudios_emergencia')->insert([
+                    'id' => $id, 'orden_id' => $id, 'emergencia_id' => $emergencia, 'area' => $datos['tipo'], 'estado' => 'pendiente',
+                    'titulo' => $datos['titulo'], 'indicaciones' => $datos['indicaciones'] ?? '',
+                    'estudios' => json_encode($datos['estudios'] ?? [['nombre' => $datos['titulo']]], JSON_THROW_ON_ERROR),
+                    'solicitante_id' => $usuario->id, 'solicitante' => mb_substr($ordenes[$indice]['usuario'], 0, 200), 'created_at' => now(), 'updated_at' => now(),
+                ]);
+            }
             $ingreso['ordenes'] = $ordenes;
 
             return $ingreso;
@@ -266,23 +300,41 @@ class EmergenciasController
     {
         $datos = $request->validate([
             'ordenId' => ['required', 'uuid'], 'revision' => ['required', 'integer', 'min:1'],
-            'registroId' => ['required', 'uuid'], 'itemId' => ['required', 'string', 'max:100'],
+            'registroId' => ['required', 'uuid'], 'itemId' => ['nullable', 'string', 'max:100'],
             'cantidad' => ['required', 'numeric', 'gt:0'], 'observacion' => ['nullable', 'string', 'max:1000'],
         ]);
-        $item = collect($catalogo->obtener())->firstWhere('id', $datos['itemId']);
-        abort_unless($item, 422, 'El ítem seleccionado no está disponible en el catálogo.');
 
-        return $this->actualizar($emergencia, function (array $ingreso) use ($datos, $item, $request): array {
+        return $this->actualizar($emergencia, function (array $ingreso) use ($datos, $catalogo, $request): array {
             $ordenes = $ingreso['ordenes'] ?? [];
             $indice = collect($ordenes)->search(fn (array $orden): bool => ($orden['id'] ?? null) === $datos['ordenId']);
             abort_if($indice === false, 404, 'No se encontró la indicación.');
             $orden = $ordenes[$indice];
-            if (collect($orden['aplicaciones'] ?? [])->contains(fn (array $aplicacion): bool => ($aplicacion['consumoId'] ?? null) === $datos['registroId'])) {
+            if ($orden['tipo'] === 'medicamento') {
+                abort_unless((float) $datos['cantidad'] === 1.0, 422, 'Registra cada administración por separado.');
+                app(AccesoCompartido::class)->exigir($request->user()->id, 'SIGNOS_VITALES_REGISTRAR');
+            }
+            if (collect($orden['aplicaciones'] ?? [])->contains(fn (array $aplicacion): bool => ($aplicacion['consumoId'] ?? $aplicacion['id'] ?? null) === $datos['registroId'])) {
                 return $ingreso;
             }
             abort_if(($orden['revision'] ?? 0) !== $datos['revision'], 409, 'La indicación cambió. Actualiza antes de aplicarla.');
             abort_if(($orden['estado'] ?? '') === 'cancelada', 422, 'La indicación está suspendida.');
-            abort_if(! empty($orden['itemId']) && $orden['itemId'] !== $datos['itemId'], 422, 'El ítem no corresponde a la indicación.');
+            abort_if(in_array($orden['tipo'], ['laboratorio', 'imagenologia'], true), 422, 'Esta solicitud se atiende en el área de Laboratorio o Imagenología.');
+            if ($orden['tipo'] === 'medicamento') {
+                $fecha = now()->toIso8601String();
+                $usuario = trim(($request->user()->nombres ?? '').' '.($request->user()->apellidos ?? '')) ?: 'Enfermería';
+                $orden['aplicaciones'][] = ['id' => $datos['registroId'], 'fecha' => $fecha, 'usuario' => $usuario, 'cantidad' => (float) $datos['cantidad'], 'observacion' => $datos['observacion'] ?? ''];
+                $orden['estado'] = 'aplicada';
+                $ingreso['ordenes'][$indice] = $orden;
+                $ingreso['registrosEnfermeria'][] = ['id' => $datos['registroId'], 'ordenId' => $orden['id'], 'tipo' => 'medicamento', 'detalle' => $orden['titulo'],
+                    'fecha' => $fecha, 'usuario' => $usuario, 'cantidad' => (float) $datos['cantidad'], 'unidad' => 'administración',
+                    'observacion' => implode(' · ', array_filter([$orden['dosis'] ?? '', $orden['via'] ?? '', $datos['observacion'] ?? '']))];
+
+                return $ingreso;
+            }
+            $item = collect($catalogo->obtener())->firstWhere('id', $datos['itemId'] ?? '');
+            abort_unless($item, 422, 'El ítem seleccionado no está disponible en el catálogo.');
+            abort_if($this->esProcedimiento($item), 422, 'Carga el paquete desde el buscador de procedimientos para descontar sus insumos.');
+            abort_if(! empty($orden['itemId']) && $orden['itemId'] !== ($datos['itemId'] ?? ''), 422, 'El ítem no corresponde a la indicación.');
             $porHora = (bool) ($orden['porHora'] ?? false);
             $this->validarModalidadCobro($item, $porHora);
             $fecha = now()->toIso8601String();
@@ -293,6 +345,29 @@ class EmergenciasController
             $orden['estado'] = $porHora ? 'en_curso' : 'aplicada';
             $ordenes[$indice] = $orden;
             $ingreso['ordenes'] = $ordenes;
+
+            return $ingreso;
+        });
+    }
+
+    public function cancelarOrden(Request $request, string $emergencia, AccesoCompartido $acceso): JsonResponse
+    {
+        $acceso->exigir($request->user()->id, 'SIGNOS_VITALES_REGISTRAR');
+        $datos = $request->validate(['ordenId' => ['required', 'uuid'], 'revision' => ['required', 'integer', 'min:1'], 'motivo' => ['required', 'string', 'max:1000']]);
+
+        return $this->actualizar($emergencia, function (array $ingreso) use ($request, $datos): array {
+            $indice = collect($ingreso['ordenes'] ?? [])->search(fn (array $orden): bool => $orden['id'] === $datos['ordenId']);
+            abort_if($indice === false, 404, 'No se encontró la orden.');
+            $orden = $ingreso['ordenes'][$indice];
+            abort_if(in_array($orden['tipo'], ['laboratorio', 'imagenologia'], true), 422, 'La solicitud corresponde a otra área.');
+            if ($orden['estado'] === 'cancelada') {
+                return $ingreso;
+            }
+            abort_unless($orden['revision'] === $datos['revision'], 409, 'La orden cambió. Actualiza antes de suspenderla.');
+            $orden['estado'] = 'cancelada';
+            $orden['revision']++;
+            $orden['historial'][] = ['fecha' => now()->toIso8601String(), 'usuario' => trim(($request->user()->nombres ?? '').' '.($request->user()->apellidos ?? '')), 'detalle' => $datos['motivo']];
+            $ingreso['ordenes'][$indice] = $orden;
 
             return $ingreso;
         });
@@ -332,6 +407,32 @@ class EmergenciasController
 
             return $ingreso;
         });
+    }
+
+    public function procedimientos(Request $request, AccesoCompartido $acceso, ProcedimientosInventario $procedimientos): JsonResponse
+    {
+        $acceso->exigir($request->user()->id, 'SIGNOS_VITALES_REGISTRAR');
+        $datos = $request->validate(['buscar' => ['nullable', 'string', 'max:150']]);
+
+        return response()->json(['data' => $procedimientos->buscar(trim($datos['buscar'] ?? ''))]);
+    }
+
+    public function cargarProcedimiento(Request $request, string $emergencia, AccesoCompartido $acceso, ProcedimientosInventario $procedimientos): JsonResponse
+    {
+        $acceso->exigir($request->user()->id, 'SIGNOS_VITALES_REGISTRAR');
+        $validado = $request->validate(['procedimientoId' => ['required', 'integer', 'min:1'], 'almacenId' => ['required', 'integer', 'min:1'], 'solicitudId' => ['required', 'uuid'], 'version' => ['required', 'string', 'size:64']]);
+        $datos = ['procedimientoId' => (int) $validado['procedimientoId'], 'almacenId' => (int) $validado['almacenId'], 'solicitudId' => $validado['solicitudId'], 'version' => $validado['version']];
+        $operacion = null;
+        $resultado = DB::transaction(function () use ($request, $emergencia, $procedimientos, $datos, &$operacion): JsonResponse {
+            DB::table('emergencias')->where('id', $emergencia)->lockForUpdate()->first() ?? abort(404);
+            abort_if($this->buscar($emergencia)->finalizada_en, 422, 'La atención ya fue finalizada.');
+            $operacion = $procedimientos->registrar($request, $emergencia, $datos);
+
+            return $this->incorporarConsumoInventario($emergencia, $operacion);
+        }, 3);
+        $acceso->conexion()->table('clinico_consumos_inventario')->where('huella', $operacion->huella)->whereNull('sincronizado_en')->update(['sincronizado_en' => now(), 'updated_at' => now()]);
+
+        return $resultado;
     }
 
     public function recuperarConsumosInventario(AccesoCompartido $acceso): JsonResponse
@@ -425,7 +526,8 @@ class EmergenciasController
         $ingreso = json_decode($cuenta->datos_ingreso ?? '[]', true) ?: [];
         $ingreso['consumos'] ??= [];
         $ingreso['registrosEnfermeria'] ??= [];
-        if (! collect($ingreso['consumos'])->contains(fn ($consumo) => ($consumo['registroId'] ?? null) === $operacion->id)) {
+        $registroId = $datos['consumo']['registroId'] ?? $operacion->id;
+        if (! collect($ingreso['consumos'])->contains(fn ($consumo) => ($consumo['registroId'] ?? null) === $registroId)) {
             $ingreso['consumos'][] = $datos['consumo'];
             $ingreso['registrosEnfermeria'][] = $datos['registro'];
             $this->sincronizarCargos($emergencia, $ingreso['consumos']);
@@ -442,6 +544,7 @@ class EmergenciasController
         $item = collect($catalogo->obtener())->firstWhere('id', $datos['itemId']);
         abort_unless($item, 422, 'El servicio seleccionado ya no está disponible en el catálogo.');
         $this->validarModalidadCobro($item, $datos['porHora']);
+        abort_if($this->esProcedimiento($item), 422, 'Carga el paquete desde el buscador de procedimientos para descontar sus insumos.');
         $consumo = [...$item, 'cobroHorasEnteras' => $this->esEquipoMedico($item), 'itemId' => $item['id'], 'registroId' => $datos['registroId'], 'cantidad' => (float) ($datos['cantidad'] ?? 1), 'porHora' => $datos['porHora'], 'inicio' => now()->toIso8601String(), 'fin' => null];
         if (! empty($datos['ordenId'])) {
             $consumo['ordenId'] = $datos['ordenId'];
@@ -857,6 +960,11 @@ class EmergenciasController
 
             return response()->json($this->presentar($this->buscar($id)));
         });
+    }
+
+    private function esProcedimiento(array $item): bool
+    {
+        return Str::upper(Str::ascii(trim($item['tipoServicio'] ?? ''))) === 'PROCEDIMIENTOS';
     }
 
     private function sincronizarCargos(string $emergenciaId, array $consumos): void
