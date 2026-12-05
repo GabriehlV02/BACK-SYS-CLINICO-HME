@@ -11,11 +11,104 @@ use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
+use PHPUnit\Framework\Attributes\DataProvider;
+use Symfony\Component\HttpKernel\Exception\HttpException;
 use Tests\TestCase;
 
 class EquiposMedicosEmergenciasTest extends TestCase
 {
     use RefreshDatabase;
+
+    protected function beforeRefreshingDatabase(): void
+    {
+        $this->prepararReferenciasContablesDePrueba();
+    }
+
+    public function test_preguardado_exige_sesion_y_permiso_de_enfermeria(): void
+    {
+        $this->postJson('/api/emergencias/qa/equipos/preguardar', [])->assertUnauthorized();
+        $id = $this->prepararEquipos();
+        $this->mock(AccesoCompartido::class)->shouldReceive('exigir')->andThrow(new HttpException(403));
+        foreach (['preguardar', 'horario', 'quitar', 'finalizar'] as $accion) {
+            $this->postJson("/api/emergencias/{$id}/equipos/{$accion}", [])->assertForbidden();
+        }
+        $this->assertDatabaseCount('cargos_atencion_emergencia', 0);
+    }
+
+    private function prepararEquipos(): string
+    {
+        $this->withoutMiddleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class]);
+        $this->actingAs(new GenericUser(['id' => '11111111-1111-4111-8111-111111111111', 'nombres' => 'Enfermeria', 'apellidos' => 'QA']));
+        $this->mock(AccesoCompartido::class)->shouldReceive('exigir')->with('11111111-1111-4111-8111-111111111111', 'SIGNOS_VITALES_REGISTRAR')->andReturnNull();
+        $this->mock(CatalogoCompartido::class)->shouldReceive('obtener')->andReturn([
+            ['id' => 'servicio-1', 'codigo' => 'SRV-1', 'nombre' => 'Monitor QA', 'tipo' => 'servicio', 'tipoServicio' => 'EQUIPOS MEDICOS', 'modalidadCobro' => 'POR_HORA', 'unidad' => null, 'precio' => 40],
+            ['id' => 'servicio-2', 'codigo' => 'SRV-2', 'nombre' => 'Equipo QA', 'tipo' => 'servicio', 'tipoServicio' => 'EQUIPOS MEDICOS', 'modalidadCobro' => 'USO_UNICO', 'unidad' => 'Unidad', 'precio' => 15],
+            ['id' => 'servicio-3', 'codigo' => 'SRV-3', 'nombre' => 'Consulta QA', 'tipo' => 'servicio', 'tipoServicio' => 'CONSULTAS', 'unidad' => null, 'precio' => 20],
+        ]);
+
+        return $this->postJson('/api/emergencias', ['cubiculo' => '6'])->assertCreated()->json('id');
+    }
+
+    public function test_preguardado_persiste_sin_generar_cargos_y_exige_fin_antes_de_finalizar(): void
+    {
+        $this->freezeTime();
+        $id = $this->prepararEquipos();
+        $hora = '22222222-2222-4222-8222-222222222222';
+        $unico = '33333333-3333-4333-8333-333333333333';
+        $this->postJson("/api/emergencias/{$id}/equipos/preguardar", ['itemId' => 'servicio-1', 'registroId' => $hora, 'precio' => 1])->assertOk()->assertJsonPath('equiposPendientes.0.precio', 40);
+        $this->postJson("/api/emergencias/{$id}/equipos/preguardar", ['itemId' => 'servicio-1', 'registroId' => $hora])->assertOk()->assertJsonCount(1, 'equiposPendientes');
+        $this->postJson("/api/emergencias/{$id}/equipos/preguardar", ['itemId' => 'servicio-2', 'registroId' => $unico])->assertOk()->assertJsonPath('equiposPendientes.1.cantidad', 1);
+        $this->getJson('/api/emergencias')->assertOk()->assertJsonCount(2, 'cuentas.0.equiposPendientes')->assertJsonCount(0, 'cuentas.0.consumos');
+        $this->assertDatabaseCount('cargos_atencion_emergencia', 0);
+        $this->postJson("/api/emergencias/{$id}/equipos/finalizar", ['registros' => [['id' => $hora, 'revision' => 1], ['id' => $unico, 'revision' => 1]]])->assertUnprocessable();
+        $this->assertDatabaseCount('cargos_atencion_emergencia', 0);
+        $this->postJson("/api/emergencias/{$id}/cierre", ['condicionEgreso' => 'vivo', 'causaEgreso' => 'hospitalaria'])->assertUnprocessable();
+        $this->postJson("/api/emergencias/{$id}/equipos/preguardar", ['itemId' => 'servicio-3', 'registroId' => '44444444-4444-4444-8444-444444444444'])->assertUnprocessable();
+    }
+
+    public static function duracionesEquipos(): array
+    {
+        return [[1, 1], [3600, 1], [3601, 2], [5400, 2], [7200, 2], [7201, 3]];
+    }
+
+    #[DataProvider('duracionesEquipos')]
+    public function test_finaliza_y_factura_horas_completas_sin_duplicar_cargos(int $segundos, int $horas): void
+    {
+        $this->freezeTime();
+        $id = $this->prepararEquipos();
+        $registro = '22222222-2222-4222-8222-222222222222';
+        $unico = '33333333-3333-4333-8333-333333333333';
+        $this->postJson("/api/emergencias/{$id}/equipos/preguardar", ['itemId' => 'servicio-1', 'registroId' => $registro])->assertOk();
+        $this->postJson("/api/emergencias/{$id}/equipos/preguardar", ['itemId' => 'servicio-2', 'registroId' => $unico])->assertOk();
+        $this->postJson("/api/emergencias/{$id}/equipos/horario", ['registroId' => $registro, 'revision' => 1, 'inicio' => now()->subSeconds($segundos)->toIso8601String(), 'fin' => now()->toIso8601String()])->assertOk();
+        $datos = ['registros' => [['id' => $registro, 'revision' => 2], ['id' => $unico, 'revision' => 1]]];
+        $this->postJson("/api/emergencias/{$id}/equipos/finalizar", $datos)->assertOk()->assertJsonCount(0, 'equiposPendientes')->assertJsonPath('consumos.0.cobroHorasEnteras', true);
+        $this->postJson("/api/emergencias/{$id}/equipos/finalizar", $datos)->assertOk()->assertJsonCount(2, 'consumos');
+        $this->assertDatabaseCount('cargos_atencion_emergencia', 2);
+        config(['services.contable.token' => str_repeat('x', 48)]);
+        $respuesta = $this->withToken(str_repeat('x', 48))->getJson('/api/integraciones/contable/cuentas-emergencias')->assertOk();
+        $detalle = collect($respuesta->json('data.0.detalles'))->firstWhere('codigo', 'SRV-1');
+        $this->assertEquals($horas, $detalle['cantidad']);
+        $this->assertEquals($horas * 40, $detalle['importe']);
+        $respuesta->assertJsonPath('data.0.total', $horas * 40 + 15);
+    }
+
+    public function test_horario_rechaza_fechas_invalidas_y_cambios_con_revision_antigua(): void
+    {
+        $this->freezeTime();
+        $id = $this->prepararEquipos();
+        $registro = '22222222-2222-4222-8222-222222222222';
+        $this->postJson("/api/emergencias/{$id}/equipos/preguardar", ['itemId' => 'servicio-1', 'registroId' => $registro])->assertOk();
+        $datos = ['registroId' => $registro, 'revision' => 1, 'inicio' => now()->subHour()->toIso8601String(), 'fin' => now()->toIso8601String()];
+        $this->postJson("/api/emergencias/{$id}/equipos/horario", [...$datos, 'fin' => $datos['inicio']])->assertUnprocessable()->assertJsonValidationErrors('fin');
+        $this->postJson("/api/emergencias/{$id}/equipos/horario", [...$datos, 'fin' => now()->addHour()->toIso8601String()])->assertUnprocessable()->assertJsonValidationErrors('fin');
+        $this->postJson("/api/emergencias/{$id}/equipos/horario", $datos)->assertOk();
+        $this->postJson("/api/emergencias/{$id}/equipos/horario", $datos)->assertConflict();
+        $this->postJson("/api/emergencias/{$id}/equipos/finalizar", ['registros' => [['id' => $registro, 'revision' => 1]]])->assertConflict();
+        $this->postJson("/api/emergencias/{$id}/equipos/quitar", ['registroId' => $registro, 'revision' => 1])->assertConflict();
+        $this->postJson("/api/emergencias/{$id}/equipos/quitar", ['registroId' => $registro, 'revision' => 2])->assertOk()->assertJsonCount(0, 'equiposPendientes');
+        $this->assertDatabaseCount('cargos_atencion_emergencia', 0);
+    }
 
     public function test_modalidad_persistida_controla_consumos_y_conserva_tarifa_del_cargo(): void
     {

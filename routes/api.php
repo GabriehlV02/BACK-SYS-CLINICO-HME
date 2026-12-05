@@ -78,6 +78,7 @@ Route::middleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::c
     Route::post('/v1/enfermeria/insumos/solicitudes/{solicitud}/dispensar', [InsumosEnfermeriaController::class, 'dispensar'])->whereUuid('solicitud');
     Route::post('/v1/enfermeria/insumos/solicitudes/{solicitud}/anular', [InsumosEnfermeriaController::class, 'anular'])->whereUuid('solicitud');
     Route::get('/v1/instrumental', [InstrumentalQuirurgicoController::class, 'index']);
+    Route::delete('/v1/instrumental/{id}', [InstrumentalQuirurgicoController::class, 'destroy'])->whereUuid('id');
     Route::post('/v1/instrumental', [InstrumentalQuirurgicoController::class, 'store']);
     Route::patch('/v1/instrumental/{id}', [InstrumentalQuirurgicoController::class, 'update'])->whereUuid('id');
     Route::patch('/v1/instrumental/{id}/cantidad', [InstrumentalQuirurgicoController::class, 'actualizarCantidad'])->whereUuid('id');
@@ -148,6 +149,10 @@ Route::middleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::c
         Route::post('/{emergencia}/uso-enfermeria', 'usoEnfermeria');
         Route::post('/recuperar-consumos-inventario', 'recuperarConsumosInventario');
         Route::post('/{emergencia}/consumos', 'consumo');
+        Route::post('/{emergencia}/equipos/preguardar', 'preguardarEquipo');
+        Route::post('/{emergencia}/equipos/horario', 'horarioEquipo');
+        Route::post('/{emergencia}/equipos/quitar', 'quitarEquipo');
+        Route::post('/{emergencia}/equipos/finalizar', 'finalizarEquipos');
         Route::post('/{emergencia}/finalizar-consumo', 'finalizarConsumo');
         Route::post('/{emergencia}/signos', 'signos');
         Route::post('/{emergencia}/balance-hidrico', 'balanceHidrico');

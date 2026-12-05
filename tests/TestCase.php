@@ -57,6 +57,15 @@ abstract class TestCase extends BaseTestCase
         $this->beforeApplicationDestroyed(fn () => DB::purge('usuarios'));
     }
 
+    protected function prepararReferenciasContablesDePrueba(): void
+    {
+        foreach (['carritos_venta', 'usuarios_sistema'] as $tabla) {
+            Schema::connection('usuarios')->create($tabla, function (Blueprint $table): void {
+                $table->uuid('id')->primary();
+            });
+        }
+    }
+
     protected function prepararAgendaDePrueba(string $nombres = 'Profesional', string $apellidos = 'prueba', ?string $id = null): string
     {
         $schema = Schema::connection('usuarios');

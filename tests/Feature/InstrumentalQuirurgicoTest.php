@@ -1,25 +1,65 @@
 <?php
+
 namespace Tests\Feature;
 
-use App\Http\Middleware\VerificarSesionCompartida;
+use App\Flows\Autenticacion\AccesoCompartido;
 use App\Http\Middleware\RegistrarAuditoriaAccion;
+use App\Http\Middleware\VerificarSesionCompartida;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
+use Symfony\Component\HttpKernel\Exception\HttpException;
 use Tests\TestCase;
 
 class InstrumentalQuirurgicoTest extends TestCase
 {
+    public function test_eliminar_material_lo_quita_del_inventario_compartido(): void
+    {
+        $id = $this->postJson('/api/v1/instrumental', ['codigo' => 'BORRAR-1', 'nombre' => 'Material de prueba', 'cantidad' => 1])->assertCreated()->json('data.id');
+        $this->app['auth']->viaRequest('prueba', fn () => (object) ['id' => 'usuario-prueba']);
+        $this->app['config']->set('auth.defaults.guard', 'prueba');
+        $this->app['config']->set('auth.guards.prueba', ['driver' => 'prueba']);
+        $this->mock(AccesoCompartido::class, function ($mock): void {
+            $mock->shouldReceive('exigir')->once()->with('usuario-prueba', 'SIGNOS_VITALES_REGISTRAR');
+        });
+        $this->deleteJson('/api/v1/instrumental/'.$id)->assertOk();
+        $this->assertDatabaseMissing('instrumental_quirurgico', ['id' => $id]);
+        $this->getJson('/api/v1/instrumental')->assertJsonCount(0, 'data');
+    }
+
+    public function test_eliminar_material_requiere_permiso(): void
+    {
+        $id = $this->postJson('/api/v1/instrumental', ['codigo' => 'BORRAR-2', 'nombre' => 'Material protegido', 'cantidad' => 1])->assertCreated()->json('data.id');
+        $this->app['auth']->viaRequest('prueba', fn () => (object) ['id' => 'usuario-prueba']);
+        $this->app['config']->set('auth.defaults.guard', 'prueba');
+        $this->app['config']->set('auth.guards.prueba', ['driver' => 'prueba']);
+        $this->mock(AccesoCompartido::class, function ($mock): void {
+            $mock->shouldReceive('exigir')->once()->andThrow(new HttpException(403));
+        });
+        $this->deleteJson('/api/v1/instrumental/'.$id)->assertForbidden();
+        $this->assertDatabaseHas('instrumental_quirurgico', ['id' => $id]);
+    }
+
     protected function setUp(): void
     {
         parent::setUp();
         $this->withoutMiddleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class]);
         Schema::dropIfExists('instrumental_quirurgico');
         Schema::create('instrumental_quirurgico', function (Blueprint $t): void {
-            $t->uuid('id')->primary(); $t->string('codigo')->unique(); $t->string('nombre'); $t->string('lote')->nullable();
-            $t->string('medida')->nullable(); $t->boolean('cuenta_con_logo')->default(false); $t->integer('cantidad'); $t->text('descripcion')->nullable(); $t->string('ubicacion'); $t->string('estado'); $t->string('imagen_ruta')->nullable(); $t->timestamps();
+            $t->uuid('id')->primary();
+            $t->string('codigo')->unique();
+            $t->string('nombre');
+            $t->string('lote')->nullable();
+            $t->string('medida')->nullable();
+            $t->boolean('cuenta_con_logo')->default(false);
+            $t->integer('cantidad');
+            $t->text('descripcion')->nullable();
+            $t->string('ubicacion');
+            $t->string('estado');
+            $t->string('imagen_ruta')->nullable();
+            $t->timestamps();
         });
         Storage::fake('instrumental');
     }
@@ -49,6 +89,7 @@ class InstrumentalQuirurgicoTest extends TestCase
         $this->postJson('/api/v1/instrumental', ['codigo' => 'inst-900', 'nombre' => 'Otro', 'cantidad' => 1])->assertUnprocessable();
         $this->assertSame(1, DB::table('instrumental_quirurgico')->count());
     }
+
     public function test_actualiza_solo_la_cantidad_y_rechaza_valores_invalidos(): void
     {
         $id = $this->postJson('/api/v1/instrumental', ['codigo' => 'PRUEBA', 'nombre' => 'Pinza', 'cantidad' => 3])->assertCreated()->json('data.id');
@@ -90,5 +131,4 @@ class InstrumentalQuirurgicoTest extends TestCase
         $this->patchJson('/api/v1/instrumental/'.$id, [...$datos, 'eliminar_imagen' => true])->assertOk()->assertJsonPath('data.imagen_ruta', null);
         Storage::disk('instrumental')->assertMissing($nueva);
     }
-
 }

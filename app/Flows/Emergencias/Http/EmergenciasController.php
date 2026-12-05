@@ -286,7 +286,7 @@ class EmergenciasController
             $porHora = (bool) ($orden['porHora'] ?? false);
             $this->validarModalidadCobro($item, $porHora);
             $fecha = now()->toIso8601String();
-            $ingreso['consumos'][] = [...$item, 'itemId' => $item['id'], 'registroId' => $datos['registroId'], 'ordenId' => $datos['ordenId'],
+            $ingreso['consumos'][] = [...$item, 'cobroHorasEnteras' => $this->esEquipoMedico($item), 'itemId' => $item['id'], 'registroId' => $datos['registroId'], 'ordenId' => $datos['ordenId'],
                 'cantidad' => (float) $datos['cantidad'], 'porHora' => $porHora, 'inicio' => $fecha, 'fin' => null];
             $orden['aplicaciones'][] = ['id' => (string) Str::uuid(), 'fecha' => $fecha, 'usuario' => trim(($request->user()?->nombres ?? '').' '.($request->user()?->apellidos ?? '')) ?: 'Sin registrar',
                 'observacion' => $datos['observacion'] ?? '', 'consumoId' => $datos['registroId']];
@@ -442,7 +442,7 @@ class EmergenciasController
         $item = collect($catalogo->obtener())->firstWhere('id', $datos['itemId']);
         abort_unless($item, 422, 'El servicio seleccionado ya no está disponible en el catálogo.');
         $this->validarModalidadCobro($item, $datos['porHora']);
-        $consumo = [...$item, 'itemId' => $item['id'], 'registroId' => $datos['registroId'], 'cantidad' => (float) ($datos['cantidad'] ?? 1), 'porHora' => $datos['porHora'], 'inicio' => now()->toIso8601String(), 'fin' => null];
+        $consumo = [...$item, 'cobroHorasEnteras' => $this->esEquipoMedico($item), 'itemId' => $item['id'], 'registroId' => $datos['registroId'], 'cantidad' => (float) ($datos['cantidad'] ?? 1), 'porHora' => $datos['porHora'], 'inicio' => now()->toIso8601String(), 'fin' => null];
         if (! empty($datos['ordenId'])) {
             $consumo['ordenId'] = $datos['ordenId'];
         }
@@ -474,6 +474,103 @@ class EmergenciasController
 
             return $ingreso;
         });
+    }
+
+    public function preguardarEquipo(Request $request, string $emergencia, CatalogoCompartido $catalogo, AccesoCompartido $acceso): JsonResponse
+    {
+        $acceso->exigir($request->user()->id, 'SIGNOS_VITALES_REGISTRAR');
+        $datos = $request->validate(['itemId' => ['required', 'string', 'max:100'], 'registroId' => ['required', 'uuid']]);
+        $item = collect($catalogo->obtener())->firstWhere('id', $datos['itemId']);
+        abort_unless($item && $this->esEquipoMedico($item)
+            && in_array($item['modalidadCobro'] ?? null, ['POR_HORA', 'USO_UNICO'], true), 422, 'Selecciona un equipo médico activo con modalidad de cobro configurada.');
+
+        return $this->actualizar($emergencia, function (array $ingreso) use ($datos, $item): array {
+            $pendientes = $ingreso['equiposPendientes'] ?? [];
+            $existente = collect([...$pendientes, ...($ingreso['consumos'] ?? [])])->firstWhere('registroId', $datos['registroId']);
+            if ($existente) {
+                abort_unless(($existente['itemId'] ?? null) === $item['id'], 409, 'Ese registro ya corresponde a otro equipo.');
+
+                return $ingreso;
+            }
+            abort_if(count($pendientes) >= 100, 422, 'Finaliza los usos pendientes antes de agregar más equipos.');
+            $hora = now()->startOfMinute()->toIso8601String();
+            $pendientes[] = [...$item, 'itemId' => $item['id'], 'registroId' => $datos['registroId'], 'revision' => 1,
+                'cantidad' => 1, 'porHora' => $item['modalidadCobro'] === 'POR_HORA', 'inicio' => $hora,
+                'fin' => $item['modalidadCobro'] === 'POR_HORA' ? null : $hora];
+            $ingreso['equiposPendientes'] = $pendientes;
+
+            return $ingreso;
+        });
+    }
+
+    public function horarioEquipo(Request $request, string $emergencia, AccesoCompartido $acceso): JsonResponse
+    {
+        $acceso->exigir($request->user()->id, 'SIGNOS_VITALES_REGISTRAR');
+        $datos = $request->validate(['registroId' => ['required', 'uuid'], 'revision' => ['required', 'integer', 'min:1'],
+            'inicio' => ['required', 'date', 'before_or_equal:now'], 'fin' => ['nullable', 'date', 'after:inicio', 'before_or_equal:now']]);
+
+        return $this->actualizar($emergencia, function (array $ingreso) use ($datos): array {
+            $indice = collect($ingreso['equiposPendientes'] ?? [])->search(fn (array $equipo): bool => $equipo['registroId'] === $datos['registroId']);
+            abort_if($indice === false, 404, 'El equipo ya no está pendiente. Actualiza la atención.');
+            $equipo = $ingreso['equiposPendientes'][$indice];
+            abort_unless($equipo['revision'] === (int) $datos['revision'], 409, 'El horario cambió en otra sesión. Actualiza la atención antes de editarlo.');
+            abort_unless($equipo['porHora'], 422, 'Los equipos de uso único no requieren horario.');
+            $ingreso['equiposPendientes'][$indice] = [...$equipo, 'inicio' => Carbon::parse($datos['inicio'])->toIso8601String(),
+                'fin' => empty($datos['fin']) ? null : Carbon::parse($datos['fin'])->toIso8601String(), 'revision' => $equipo['revision'] + 1];
+
+            return $ingreso;
+        });
+    }
+
+    public function quitarEquipo(Request $request, string $emergencia, AccesoCompartido $acceso): JsonResponse
+    {
+        $acceso->exigir($request->user()->id, 'SIGNOS_VITALES_REGISTRAR');
+        $datos = $request->validate(['registroId' => ['required', 'uuid'], 'revision' => ['required', 'integer', 'min:1']]);
+
+        return $this->actualizar($emergencia, function (array $ingreso) use ($datos): array {
+            $equipo = collect($ingreso['equiposPendientes'] ?? [])->firstWhere('registroId', $datos['registroId']);
+            abort_unless($equipo, 404, 'El equipo ya no está pendiente.');
+            abort_unless($equipo['revision'] === (int) $datos['revision'], 409, 'El equipo cambió en otra sesión. Actualiza la atención.');
+            $ingreso['equiposPendientes'] = array_values(array_filter($ingreso['equiposPendientes'], fn (array $registro): bool => $registro['registroId'] !== $datos['registroId']));
+
+            return $ingreso;
+        });
+    }
+
+    public function finalizarEquipos(Request $request, string $emergencia, AccesoCompartido $acceso): JsonResponse
+    {
+        $acceso->exigir($request->user()->id, 'SIGNOS_VITALES_REGISTRAR');
+        $datos = $request->validate(['registros' => ['required', 'array', 'min:1', 'max:100'],
+            'registros.*.id' => ['required', 'uuid', 'distinct'], 'registros.*.revision' => ['required', 'integer', 'min:1']]);
+
+        return $this->actualizar($emergencia, function (array $ingreso) use ($datos): array {
+            $ids = array_column($datos['registros'], 'id');
+            $consumos = $ingreso['consumos'] ?? [];
+            if (collect($consumos)->where('equipoUsoFinalizado', true)->whereIn('registroId', $ids)->count() === count($ids)) {
+                return $ingreso;
+            }
+            $pendientes = $ingreso['equiposPendientes'] ?? [];
+            abort_unless(count($pendientes) === count($ids), 409, 'La lista de equipos cambió. Actualiza la atención antes de finalizar.');
+            foreach ($pendientes as $equipo) {
+                $revision = collect($datos['registros'])->firstWhere('id', $equipo['registroId']);
+                abort_unless($revision && (int) $revision['revision'] === $equipo['revision'], 409, 'Un horario cambió. Actualiza la atención antes de finalizar.');
+                abort_if($equipo['porHora'] && empty($equipo['fin']), 422, 'Completa la hora de fin de todos los equipos antes de finalizar los usos.');
+                $duracion = $equipo['porHora'] ? Carbon::parse($equipo['inicio'])->diffInMilliseconds(Carbon::parse($equipo['fin']), false) : 0;
+                abort_if($equipo['porHora'] && ($duracion <= 0 || Carbon::parse($equipo['fin'])->isFuture()), 422, 'Revisa las horas de inicio y fin de los equipos.');
+                $consumos[] = [...$equipo, 'equipoUsoFinalizado' => true, 'cobroHorasEnteras' => true,
+                    'tiempoAcumuladoMs' => (int) $duracion, 'cantidad' => 1];
+            }
+            $ingreso['consumos'] = $consumos;
+            $ingreso['equiposPendientes'] = [];
+
+            return $ingreso;
+        });
+    }
+
+    /** @param array<string, mixed> $item */
+    private function esEquipoMedico(array $item): bool
+    {
+        return ($item['tipo'] ?? '') === 'servicio' && Str::upper(Str::ascii(Str::squish($item['tipoServicio'] ?? ''))) === 'EQUIPOS MEDICOS';
     }
 
     /** @param array{modalidadCobro?: ?string, unidad?: ?string} $item */
@@ -713,6 +810,7 @@ class EmergenciasController
             abort_if($cuenta->finalizada_en, 422, 'La atención ya fue finalizada.');
             $ingreso = json_decode($cuenta->datos_ingreso ?? '[]', true) ?: [];
             $fechaCierre = now()->toIso8601String();
+            abort_if(! empty($ingreso['equiposPendientes']), 422, 'Finaliza los usos de equipos médicos pendientes antes de cerrar la atención.');
             $ingreso['consumos'] ??= [];
             foreach ($ingreso['consumos'] as &$consumo) {
                 if (($consumo['porHora'] ?? false) && empty($consumo['fin'])) {
@@ -857,6 +955,7 @@ class EmergenciasController
             'identidad' => $identidad,
             'signos' => $signos,
             'consumos' => $ingreso['consumos'] ?? [],
+            'equiposPendientes' => $ingreso['equiposPendientes'] ?? [],
             'evaluaciones' => $ingreso['evaluaciones'] ?? [],
             'ordenes' => $ingreso['ordenes'] ?? [],
             'registrosEnfermeria' => $ingreso['registrosEnfermeria'] ?? [],

@@ -30,17 +30,23 @@ class CuentasContablesController
                 $cantidad = (float) ($datos['cantidad'] ?? 1);
                 if (! empty($datos['porHora'])) {
                     $ms = max(0, (int) ($datos['tiempoAcumuladoMs'] ?? 0));
-                    if (empty($datos['fin']) && ! empty($datos['inicio'])) $ms += max(0, Carbon::parse($datos['inicio'])->diffInMilliseconds(now(), false));
-                    if (! isset($datos['tiempoAcumuladoMs']) && ! empty($datos['fin']) && ! empty($datos['inicio'])) $ms = max(0, Carbon::parse($datos['inicio'])->diffInMilliseconds(Carbon::parse($datos['fin']), false));
-                    $cantidad = max(0.5, ceil($ms / 1800000) * 0.5);
+                    if (empty($datos['fin']) && ! empty($datos['inicio'])) {
+                        $ms += max(0, Carbon::parse($datos['inicio'])->diffInMilliseconds(now(), false));
+                    }
+                    if (! isset($datos['tiempoAcumuladoMs']) && ! empty($datos['fin']) && ! empty($datos['inicio'])) {
+                        $ms = max(0, Carbon::parse($datos['inicio'])->diffInMilliseconds(Carbon::parse($datos['fin']), false));
+                    }
+                    $cantidad = ! empty($datos['cobroHorasEnteras']) ? max(1, ceil($ms / 3600000)) : max(0.5, ceil($ms / 1800000) * 0.5);
                 }
                 $precio = (float) ($datos['precio'] ?? 0);
+
                 return ['id' => $cargo->id, 'concepto' => $datos['nombre'] ?? 'Sin descripción', 'codigo' => $datos['codigo'] ?? '',
                     'tipo' => $datos['tipo'] ?? '', 'fecha' => $datos['inicio'] ?? null, 'cantidad' => $cantidad,
                     'unidad' => ! empty($datos['porHora']) ? 'hora' : ($datos['unidad'] ?? ''), 'precio' => $precio,
                     'importe' => round($precio * $cantidad, 2)];
             })->values();
             $total = round($detalles->sum('importe'), 2);
+
             return ['id' => $cuenta->id, 'codigo' => $cuenta->codigo_atencion, 'emergenciaId' => $cuenta->emergencia_id,
                 'paciente' => $paciente, 'documento' => $cuenta->ci ?: ($identidad['documento'] ?? ''),
                 'origen' => 'Emergencias', 'fecha' => $cuenta->iniciada_en, 'atencionFinalizada' => $cuenta->finalizada_en !== null,

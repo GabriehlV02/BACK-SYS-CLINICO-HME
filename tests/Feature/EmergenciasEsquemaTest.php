@@ -18,6 +18,11 @@ class EmergenciasEsquemaTest extends TestCase
 {
     use RefreshDatabase;
 
+    protected function beforeRefreshingDatabase(): void
+    {
+        $this->prepararReferenciasContablesDePrueba();
+    }
+
     public function test_diagnosticos_por_emergencia_son_unicos_y_se_conservan_al_cerrar(): void
     {
         $this->withoutMiddleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class]);
@@ -174,16 +179,45 @@ class EmergenciasEsquemaTest extends TestCase
     public function test_aplicacion_de_orden_e_insumo_de_enfermeria_generan_cargos(): void
     {
         $this->withoutMiddleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class]);
-        Schema::create('roles_cuenta_prueba', function (Blueprint $tabla): void { $tabla->string('codigo'); $tabla->string('nombre'); });
+        Schema::create('roles_cuenta_prueba', function (Blueprint $tabla): void {
+            $tabla->string('codigo');
+            $tabla->string('nombre');
+        });
         $this->aislarUsuarios();
         $schema = Schema::connection('usuarios');
-        $schema->create('sucursales_inventario', function (Blueprint $t): void { $t->id(); $t->boolean('activo'); });
-        $schema->create('almacenes_inventario', function (Blueprint $t): void { $t->id(); $t->integer('sucursal_id'); $t->boolean('activo'); });
-        $schema->create('lotes_items', function (Blueprint $t): void { $t->id(); $t->integer('item_id'); $t->date('vencimiento')->nullable(); });
-        $schema->create('existencias_lote', function (Blueprint $t): void { $t->id(); $t->integer('almacen_id'); $t->integer('lote_id'); $t->decimal('cantidad', 18, 3); $t->timestamps(); });
+        $schema->create('sucursales_inventario', function (Blueprint $t): void {
+            $t->id();
+            $t->boolean('activo');
+        });
+        $schema->create('almacenes_inventario', function (Blueprint $t): void {
+            $t->id();
+            $t->integer('sucursal_id');
+            $t->boolean('activo');
+        });
+        $schema->create('lotes_items', function (Blueprint $t): void {
+            $t->id();
+            $t->integer('item_id');
+            $t->date('vencimiento')->nullable();
+        });
+        $schema->create('existencias_lote', function (Blueprint $t): void {
+            $t->id();
+            $t->integer('almacen_id');
+            $t->integer('lote_id');
+            $t->decimal('cantidad', 18, 3);
+            $t->timestamps();
+        });
         $schema->create('clinico_consumos_inventario', function (Blueprint $t): void {
-            $t->uuid('id')->primary(); $t->uuid('emergencia_id'); $t->uuid('usuario_id'); $t->integer('almacen_id'); $t->integer('item_id');
-            $t->decimal('cantidad', 18, 3); $t->string('huella'); $t->json('datos_clinicos'); $t->json('lotes'); $t->timestamp('sincronizado_en')->nullable(); $t->timestamps();
+            $t->uuid('id')->primary();
+            $t->uuid('emergencia_id');
+            $t->uuid('usuario_id');
+            $t->integer('almacen_id');
+            $t->integer('item_id');
+            $t->decimal('cantidad', 18, 3);
+            $t->string('huella');
+            $t->json('datos_clinicos');
+            $t->json('lotes');
+            $t->timestamp('sincronizado_en')->nullable();
+            $t->timestamps();
         });
         $db = DB::connection('usuarios');
         $db->table('sucursales_inventario')->insert(['id' => 1, 'activo' => true]);
