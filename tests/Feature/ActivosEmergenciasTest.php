@@ -18,6 +18,11 @@ class ActivosEmergenciasTest extends TestCase
 {
     use RefreshDatabase;
 
+    protected function beforeRefreshingDatabase(): void
+    {
+        $this->prepararReferenciasContablesDePrueba();
+    }
+
     public function test_separa_listados_filtros_y_registros_por_area(): void
     {
         $this->autorizar();

@@ -33,11 +33,13 @@ use App\Http\Controllers\ActivosEmergenciasController;
 use App\Http\Controllers\AtencionConsultaController;
 use App\Http\Controllers\CitasController;
 use App\Http\Controllers\ConfiguracionSignosVitalesController;
+use App\Http\Controllers\DevolucionesFarmaciaController;
 use App\Http\Controllers\DiagnosticosController;
 use App\Http\Controllers\HistorialAtencionPortalController;
 use App\Http\Controllers\HorariosConsultaController;
 use App\Http\Controllers\InstrumentalQuirurgicoController;
 use App\Http\Controllers\InsumosEnfermeriaController;
+use App\Http\Controllers\InternacionesCompartidasController;
 use App\Http\Controllers\InventarioCocinaController;
 use App\Http\Controllers\MiActividadController;
 use App\Http\Controllers\PacienteFichaController;
@@ -48,6 +50,7 @@ use App\Http\Controllers\UnidadesMedidaSignosVitalesController;
 use App\Http\Controllers\ValoracionesSignosVitalesController;
 use App\Http\Controllers\VentaProductosRecepcionController;
 use App\Http\Controllers\VincularClienteContableController;
+use App\Http\Middleware\AutorizarEmergencias;
 use App\Http\Middleware\RegistrarAuditoriaAccion;
 use App\Http\Middleware\VerificarIntegracionContable;
 use App\Http\Middleware\VerificarSesionCompartida;
@@ -88,6 +91,8 @@ Route::middleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::c
     Route::get('/v1/recepcion/ventas/opciones', [VentaProductosRecepcionController::class, 'opciones']);
     Route::get('/v1/recepcion/clientes/{cliente}/ventas', [VentaProductosRecepcionController::class, 'historial'])->whereUuid('cliente');
     Route::post('/v1/recepcion/ventas', [VentaProductosRecepcionController::class, 'store']);
+    Route::post('/v1/recepcion/preventas', [VentaProductosRecepcionController::class, 'preventa']);
+    Route::get('/v1/recepcion/preventas/{preventa}', [VentaProductosRecepcionController::class, 'consultarPreventa'])->whereUuid('preventa');
     Route::get('/v1/cocina/personal', [VentaProductosRecepcionController::class, 'personalCocina']);
     Route::get('/v1/cocina/cuentas', [VentaProductosRecepcionController::class, 'cuentasCocina']);
     Route::get('/v1/cocina/inventario', [InventarioCocinaController::class, 'index']);
@@ -145,7 +150,7 @@ Route::middleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::c
     Route::get('/auditorias/ventas', [AuditoriaVentasController::class, 'index']);
     Route::get('/auditorias/atencion', [AuditoriaAtencionController::class, 'index']);
 
-    Route::prefix('emergencias')->controller(EmergenciasController::class)->group(function (): void {
+    Route::prefix('emergencias')->middleware(AutorizarEmergencias::class)->controller(EmergenciasController::class)->group(function (): void {
         Route::get('/', 'index');
         Route::post('/', 'store');
         Route::get('/catalogo', 'catalogo');
@@ -175,6 +180,13 @@ Route::middleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::c
         Route::post('/{emergencia}/traslado-ambulancia', 'trasladoAmbulancia');
         Route::post('/{emergencia}/identidad', 'identidad');
         Route::post('/{emergencia}/cierre', 'cierre');
+        Route::post('/{emergencia}/pagos', 'pago')->whereUuid('emergencia');
+        Route::post('/{emergencia}/traslado-internacion', [InternacionesCompartidasController::class, 'store'])->whereUuid('emergencia');
+    });
+
+    Route::middleware(AutorizarEmergencias::class.':internacion')->group(function (): void {
+        Route::get('/internaciones-compartidas', [InternacionesCompartidasController::class, 'index']);
+        Route::patch('/internaciones-compartidas/{internacion}', [InternacionesCompartidasController::class, 'update'])->whereUuid('internacion');
     });
 
     Route::prefix('orthanc')->controller(OrthancController::class)->group(function (): void {
@@ -189,6 +201,10 @@ Route::middleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::c
 
     Route::prefix('v1')->group(function (): void {
         Route::get('/farmacia/reportes/ventas', ReporteVentasFarmaciaController::class);
+        Route::get('/farmacia/devoluciones/almacenes', [DevolucionesFarmaciaController::class, 'opciones']);
+        Route::get('/farmacia/devoluciones/productos', [DevolucionesFarmaciaController::class, 'productos']);
+        Route::get('/farmacia/devoluciones', [DevolucionesFarmaciaController::class, 'index']);
+        Route::post('/farmacia/devoluciones', [DevolucionesFarmaciaController::class, 'store']);
         Route::get('/farmacia/productos', [FarmaciaAlmacenController::class, 'index']);
         Route::post('/farmacia/productos', [FarmaciaAlmacenController::class, 'store']);
         Route::get('/farmacia/almacen', [FarmaciaAlmacenController::class, 'index']);
@@ -223,7 +239,7 @@ Route::middleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::c
         Route::get('/pacientes/{paciente}/documentos-clinicos', [DocumentosHistoriaClinicaController::class, 'index'])->whereUuid('paciente');
         Route::post('/pacientes/{paciente}/documentos-clinicos', [DocumentosHistoriaClinicaController::class, 'guardarHojaClinica'])->whereUuid('paciente');
         Route::post('/citas/{cita}/documento-clinico', [DocumentosHistoriaClinicaController::class, 'guardarHojaConsulta'])->whereNumber('cita');
-        Route::post('/emergencias/{emergencia}/reportes', [DocumentosHistoriaClinicaController::class, 'guardarReporteEmergencia'])->whereUuid('emergencia');
+        Route::post('/emergencias/{emergencia}/reportes', [DocumentosHistoriaClinicaController::class, 'guardarReporteEmergencia'])->whereUuid('emergencia')->middleware(AutorizarEmergencias::class);
         Route::get('/documentos-clinicos/{documento}/archivo', [DocumentosHistoriaClinicaController::class, 'archivo'])->whereUuid('documento');
         Route::patch('/estudios/{estudio}', [EstudiosController::class, 'actualizar']);
         Route::get('/atenciones/{atencion}/estancias', [EstanciasAtencionController::class, 'index']);

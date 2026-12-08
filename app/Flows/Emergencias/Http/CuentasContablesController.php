@@ -2,6 +2,7 @@
 
 namespace App\Flows\Emergencias\Http;
 
+use App\Flows\Emergencias\CobrosEmergencia;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\DB;
@@ -46,11 +47,13 @@ class CuentasContablesController
                     'importe' => round($precio * $cantidad, 2)];
             })->values();
             $total = round($detalles->sum('importe'), 2);
+            $resumen = app(CobrosEmergencia::class)->resumen($ingreso);
 
             return ['id' => $cuenta->id, 'codigo' => $cuenta->codigo_atencion, 'emergenciaId' => $cuenta->emergencia_id,
                 'paciente' => $paciente, 'documento' => $cuenta->ci ?: ($identidad['documento'] ?? ''),
                 'origen' => 'Emergencias', 'fecha' => $cuenta->iniciada_en, 'atencionFinalizada' => $cuenta->finalizada_en !== null,
-                'estado' => $cuenta->estado, 'moneda' => $cuenta->moneda, 'total' => $total, 'detalles' => $detalles];
+                'estado' => $cuenta->estado, 'moneda' => $cuenta->moneda, 'total' => $total, 'detalles' => $detalles,
+                'pagado' => $resumen['pagado'], 'descuento' => $resumen['descuento'], 'saldo' => max(0, round($total - $resumen['pagado'] - $resumen['descuento'], 2))];
         });
 
         return response()->json(['data' => $resultado])->header('Cache-Control', 'no-store');

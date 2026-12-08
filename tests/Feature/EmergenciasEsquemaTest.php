@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Flows\Autenticacion\AccesoCompartido;
 use App\Flows\Farmacia\CatalogoCompartido;
+use App\Http\Middleware\AutorizarEmergencias;
 use App\Http\Middleware\RegistrarAuditoriaAccion;
 use App\Http\Middleware\VerificarSesionCompartida;
 use Illuminate\Auth\GenericUser;
@@ -25,7 +26,7 @@ class EmergenciasEsquemaTest extends TestCase
 
     public function test_diagnosticos_por_emergencia_son_unicos_y_se_conservan_al_cerrar(): void
     {
-        $this->withoutMiddleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class]);
+        $this->withoutMiddleware([AutorizarEmergencias::class, VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class]);
         DB::table('diagnosticos')->insert(['codigo' => 'QA', 'nombre' => 'Prueba', 'nombre_original' => 'Prueba', 'uri_linealizacion' => 'qa']);
         $id = $this->postJson('/api/emergencias', ['cubiculo' => '2'])->assertCreated()->json('id');
         $url = "/api/emergencias/{$id}/diagnosticos";
@@ -41,7 +42,7 @@ class EmergenciasEsquemaTest extends TestCase
 
     public function test_documentacion_clinica_persiste_por_seccion_y_no_admite_cambios_tras_el_cierre(): void
     {
-        $this->withoutMiddleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class]);
+        $this->withoutMiddleware([AutorizarEmergencias::class, VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class]);
         $id = $this->postJson('/api/emergencias', ['cubiculo' => '2'])->assertCreated()->json('id');
         $this->postJson("/api/emergencias/{$id}/documentacion", ['seccion' => 'anamnesis', 'datos' => ['relato' => 'Relato de prueba', 'impresion' => 'Dolor', 'fotos' => []]])->assertOk();
         $this->postJson("/api/emergencias/{$id}/documentacion", ['seccion' => 'revision', 'datos' => ['general' => '{"estados":["Fiebre"],"detalle":""}']])->assertOk();
@@ -53,7 +54,7 @@ class EmergenciasEsquemaTest extends TestCase
 
     public function test_evaluacion_identifica_al_profesional_y_su_rol_sin_aceptar_un_autor_enviado_por_el_cliente(): void
     {
-        $this->withoutMiddleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class]);
+        $this->withoutMiddleware([AutorizarEmergencias::class, VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class]);
         Schema::create('roles_prueba', function (Blueprint $tabla): void {
             $tabla->string('codigo');
             $tabla->string('nombre');
@@ -73,7 +74,7 @@ class EmergenciasEsquemaTest extends TestCase
 
     public function test_inicia_sin_identificacion_y_conserva_la_fecha_de_ingreso(): void
     {
-        $this->withoutMiddleware(VerificarSesionCompartida::class);
+        $this->withoutMiddleware([AutorizarEmergencias::class, VerificarSesionCompartida::class]);
 
         $respuesta = $this->postJson('/api/emergencias', [
             'cubiculo' => '2',
@@ -91,7 +92,7 @@ class EmergenciasEsquemaTest extends TestCase
 
     public function test_iniciar_atencion_persiste_y_aparece_en_el_listado(): void
     {
-        $this->withoutMiddleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class]);
+        $this->withoutMiddleware([AutorizarEmergencias::class, VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class]);
         $respuesta = $this->postJson('/api/emergencias', [
             'cubiculo' => '2',
             'inicio' => '2026-10-29T15:35:00.000Z',
@@ -110,7 +111,7 @@ class EmergenciasEsquemaTest extends TestCase
 
     public function test_registra_evalua_y_cierra_emergencia_sin_tablas_anticipadas(): void
     {
-        $this->withoutMiddleware(VerificarSesionCompartida::class);
+        $this->withoutMiddleware([AutorizarEmergencias::class, VerificarSesionCompartida::class]);
         $id = $this->postJson('/api/emergencias', ['cubiculo' => '1'])->assertCreated()->json('id');
         $this->assertDatabaseHas('emergencias', ['id' => $id, 'ubicacion_activa' => '1']);
         $this->postJson('/api/emergencias', ['cubiculo' => '1'])->assertUnprocessable();
@@ -138,7 +139,7 @@ class EmergenciasEsquemaTest extends TestCase
 
     public function test_balance_y_traslado_persisten_y_rechazan_cambios_despues_del_cierre(): void
     {
-        $this->withoutMiddleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class]);
+        $this->withoutMiddleware([AutorizarEmergencias::class, VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class]);
         $id = $this->postJson('/api/emergencias', ['cubiculo' => '5'])->assertCreated()->json('id');
         $balance = ['id' => '11111111-1111-4111-8111-111111111111', 'tipo' => 'ingreso', 'volumen' => 250, 'detalle' => 'Suero', 'anotacion' => 'Observación', 'fecha' => '2026-11-17', 'hora' => '10:30'];
         $traslado = ['fecha' => '2026-11-18', 'hora' => '11:30', 'destino' => 'Hospital', 'motivo' => 'Transferencia'];
@@ -156,7 +157,7 @@ class EmergenciasEsquemaTest extends TestCase
 
     public function test_crea_cuenta_y_registra_consumo_sin_duplicar_reintentos(): void
     {
-        $this->withoutMiddleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class]);
+        $this->withoutMiddleware([AutorizarEmergencias::class, VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class]);
         $this->mock(CatalogoCompartido::class)->shouldReceive('obtener')->andReturn([
             ['id' => 'servicio-1', 'codigo' => 'SRV-1', 'nombre' => 'Laboratorio', 'tipo' => 'servicio', 'unidad' => 'Unidad', 'precio' => 25],
         ]);
@@ -178,7 +179,7 @@ class EmergenciasEsquemaTest extends TestCase
 
     public function test_aplicacion_de_orden_e_insumo_de_enfermeria_generan_cargos(): void
     {
-        $this->withoutMiddleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class]);
+        $this->withoutMiddleware([AutorizarEmergencias::class, VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class]);
         Schema::create('roles_cuenta_prueba', function (Blueprint $tabla): void {
             $tabla->string('codigo');
             $tabla->string('nombre');
@@ -260,7 +261,7 @@ class EmergenciasEsquemaTest extends TestCase
 
     public function test_signos_de_emergencia_respetan_la_configuracion_del_servicio(): void
     {
-        $this->withoutMiddleware(VerificarSesionCompartida::class);
+        $this->withoutMiddleware([AutorizarEmergencias::class, VerificarSesionCompartida::class]);
         $id = $this->postJson('/api/emergencias', ['cubiculo' => '4'])->assertCreated()->json('id');
         DB::table('servicio_signo_vital')->where('servicio_id', 'emergencias')->delete();
         DB::table('servicio_signo_vital')->insert([

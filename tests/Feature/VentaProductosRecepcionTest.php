@@ -41,6 +41,7 @@ class VentaProductosRecepcionTest extends TestCase
             'carritos_venta (id text primary key, codigo text, cliente_id text, usuario_sistema_id text, sucursal_id integer, caja_id integer, estado text, moneda text, subtotal numeric, descuento numeric, total numeric, observaciones text, cobrada_en text, created_at text, updated_at text)',
             'carrito_venta_detalles (id text primary key, carrito_venta_id text, codigo_item text, nombre_item text, tipo_item text, cantidad numeric, precio_unitario numeric, descuento numeric, total numeric, created_at text, updated_at text)',
             'ventas_clinicas_solicitudes (solicitud_id text primary key, usuario_id text, venta_id text, huella text, pagos text, cambio numeric, created_at text, updated_at text)',
+            'preventas_clinicas (id text primary key, solicitud_id text unique, ultima_solicitud_id text unique, huella text, datos text, revision integer default 1, creado_por text, actualizado_por text, created_at text, updated_at text)',
             'ventas_clinicas_salidas (id integer primary key, venta_id text, lote_id integer, almacen_id integer, cantidad numeric, created_at text, updated_at text)',
             'cocina_cuentas (venta_id text primary key, usuario_id text, nombre_personal text, monto numeric, saldo numeric, created_at text, updated_at text)',
         ];
@@ -69,6 +70,126 @@ class VentaProductosRecepcionTest extends TestCase
     private function datos(int $cantidad = 2): array
     {
         return ['solicitud_id' => '22222222-2222-4222-8222-222222222222', 'cliente_id' => '11111111-1111-4111-8111-111111111111', 'caja_id' => 1, 'almacen_id' => 1, 'descuento' => 0, 'detalles' => [['item_id' => 1, 'cantidad' => $cantidad, 'precio_unitario' => 5]], 'pagos' => [['metodo' => 'Efectivo', 'monto' => $cantidad * 5]]];
+    }
+
+    public function test_pago_mixto_guarda_ambos_metodos_y_una_sola_salida(): void
+    {
+        $datos = $this->datos();
+        $datos['pagos'] = [['metodo' => 'Efectivo', 'monto' => 6], ['metodo' => 'QR', 'monto' => 4]];
+        $id = $this->postJson('/api/v1/recepcion/ventas', $datos)->assertCreated()->json('data.id');
+        $solicitud = DB::table('ventas_clinicas_solicitudes')->where('venta_id', $id)->first();
+        $this->assertSame($datos['pagos'], json_decode($solicitud->pagos, true));
+        $this->assertEquals(0, $solicitud->cambio);
+        $this->assertDatabaseHas('carritos_venta', ['id' => $id, 'total' => 10, 'estado' => 'COMPLETADA']);
+        $this->assertDatabaseCount('ventas_clinicas_salidas', 1);
+        $this->assertEquals(1, DB::table('existencias_lote')->value('cantidad'));
+    }
+
+    public function test_rechaza_pagos_negativos_insuficientes_y_cambio_sin_efectivo(): void
+    {
+        foreach ([['metodo' => 'Efectivo', 'monto' => -1], ['metodo' => 'Efectivo', 'monto' => 9], ['metodo' => 'QR', 'monto' => 11]] as $pago) {
+            $this->postJson('/api/v1/recepcion/ventas', [...$this->datos(), 'pagos' => [$pago]])->assertUnprocessable();
+        }
+        $this->assertDatabaseCount('carritos_venta', 0);
+        $this->assertDatabaseCount('ventas_clinicas_salidas', 0);
+        $this->assertEquals(3, DB::table('existencias_lote')->value('cantidad'));
+    }
+
+    public function test_no_vende_un_lote_vencido_y_usa_el_lote_vigente(): void
+    {
+        $this->freezeTime();
+        DB::table('lotes_items')->where('id', 1)->update(['vencimiento' => now()->subDay()->toDateString()]);
+        $this->postJson('/api/v1/recepcion/ventas', $this->datos())->assertUnprocessable();
+        $this->assertDatabaseCount('carritos_venta', 0);
+        DB::table('lotes_items')->insert(['id' => 2, 'item_id' => 1, 'vencimiento' => now()->addMonth()->toDateString()]);
+        DB::table('existencias_lote')->insert(['id' => 2, 'lote_id' => 2, 'almacen_id' => 1, 'cantidad' => 2]);
+        $this->postJson('/api/v1/recepcion/ventas', $this->datos())->assertCreated();
+        $this->assertDatabaseHas('existencias_lote', ['id' => 1, 'cantidad' => 3]);
+        $this->assertDatabaseHas('existencias_lote', ['id' => 2, 'cantidad' => 0]);
+        $this->assertDatabaseHas('ventas_clinicas_salidas', ['lote_id' => 2, 'cantidad' => 2]);
+    }
+
+    public function test_no_toma_stock_de_otro_almacen(): void
+    {
+        DB::table('existencias_lote')->where('id', 1)->update(['almacen_id' => 2]);
+        $this->postJson('/api/v1/recepcion/ventas', $this->datos())->assertUnprocessable();
+        $this->assertDatabaseCount('carritos_venta', 0);
+        $this->assertEquals(3, DB::table('existencias_lote')->value('cantidad'));
+    }
+
+    private function habilitarReporteFarmacia(): void
+    {
+        DB::table('roles')->insert(['id' => 'qa', 'activo' => true]);
+        DB::table('rol_usuario')->insert(['usuario_id' => 'user', 'rol_id' => 'qa']);
+        DB::table('sistemas')->insert(['id' => 'conta', 'codigo' => 'CONTABLE', 'activo' => true]);
+        DB::table('rol_sistema')->insert(['rol_id' => 'qa', 'sistema_id' => 'conta']);
+        DB::table('permisos')->insert(['id' => 'ver', 'sistema_id' => 'conta', 'codigo' => 'VENTAS_VER', 'activo' => true]);
+        DB::table('permiso_rol')->insert(['rol_id' => 'qa', 'permiso_id' => 'ver']);
+    }
+
+    public function test_venta_de_farmacia_aparece_en_su_reporte_y_no_mezcla_recepcion(): void
+    {
+        $this->habilitarReporteFarmacia();
+        $datos = [...$this->datos(1), 'origen' => 'farmacia'];
+        $id = $this->postJson('/api/v1/recepcion/ventas', $datos)->assertCreated()->json('data.id');
+        $this->postJson('/api/v1/recepcion/ventas', [...$this->datos(1), 'solicitud_id' => '33333333-3333-4333-8333-333333333333'])->assertCreated();
+        $this->getJson('/api/v1/farmacia/reportes/ventas?fecha_desde='.now()->toDateString().'&fecha_hasta='.now()->toDateString())
+            ->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $id);
+    }
+
+    public function test_recupera_en_el_reporte_ventas_antiguas_de_la_caja_de_farmacia(): void
+    {
+        $this->habilitarReporteFarmacia();
+        DB::table('cajas')->where('id', 1)->update(['nombre' => 'CAJA DE FARMACIA']);
+        $id = $this->postJson('/api/v1/recepcion/ventas', $this->datos())->assertCreated()->json('data.id');
+        $this->getJson('/api/v1/farmacia/reportes/ventas?fecha_desde='.now()->toDateString().'&fecha_hasta='.now()->toDateString())
+            ->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $id);
+    }
+
+    public function test_preventa_es_compartida_y_no_cobra_ni_descuenta_hasta_completarla(): void
+    {
+        $datos = [...$this->datos(), 'origen' => 'farmacia', 'pagos' => []];
+        $id = $this->postJson('/api/v1/recepcion/preventas', $datos)->assertCreated()->assertJsonPath('data.estado', 'BORRADOR')->json('data.id');
+        $this->postJson('/api/v1/recepcion/preventas', $datos)->assertCreated()->assertJsonPath('data.id', $id);
+        $this->assertDatabaseCount('carritos_venta', 1);
+        $this->assertDatabaseCount('ventas_clinicas_solicitudes', 0);
+        $this->assertDatabaseCount('ventas_clinicas_salidas', 0);
+        $this->assertEquals(3, DB::table('existencias_lote')->value('cantidad'));
+        $this->getJson('/api/v1/recepcion/preventas/'.$id)->assertOk()->assertJsonPath('data.revision', 1)->assertJsonPath('data.detalles.0.cantidad', 2);
+        $this->getJson('/api/v1/recepcion/clientes/'.$datos['cliente_id'].'/ventas')->assertOk()->assertJsonPath('data.0.estado', 'BORRADOR');
+        $cobro = [...$this->datos(), 'origen' => 'farmacia', 'solicitud_id' => '33333333-3333-4333-8333-333333333333', 'preventa_id' => $id, 'preventa_revision' => 1];
+        $this->postJson('/api/v1/recepcion/ventas', $cobro)->assertCreated()->assertJsonPath('data.id', $id)->assertJsonPath('data.estado', 'COMPLETADA');
+        $this->postJson('/api/v1/recepcion/ventas', $cobro)->assertCreated()->assertJsonPath('data.id', $id);
+        $this->assertDatabaseCount('carritos_venta', 1);
+        $this->assertDatabaseCount('carrito_venta_detalles', 1);
+        $this->assertDatabaseCount('ventas_clinicas_solicitudes', 1);
+        $this->assertEquals(1, DB::table('existencias_lote')->value('cantidad'));
+        $this->getJson('/api/v1/recepcion/preventas/'.$id)->assertConflict();
+        $this->postJson('/api/v1/recepcion/ventas', [...$cobro, 'solicitud_id' => '44444444-4444-4444-8444-444444444444'])->assertConflict();
+    }
+
+    public function test_preventa_rechaza_ediciones_antiguas_y_revalida_el_stock_al_cobrar(): void
+    {
+        $datos = [...$this->datos(), 'pagos' => []];
+        $id = $this->postJson('/api/v1/recepcion/preventas', $datos)->assertCreated()->json('data.id');
+        $edicion = [...$datos, 'solicitud_id' => '33333333-3333-4333-8333-333333333333', 'preventa_id' => $id, 'preventa_revision' => 1];
+        $this->postJson('/api/v1/recepcion/preventas', $edicion)->assertCreated();
+        $this->postJson('/api/v1/recepcion/preventas', $edicion)->assertCreated();
+        $this->postJson('/api/v1/recepcion/preventas', [...$edicion, 'solicitud_id' => '44444444-4444-4444-8444-444444444444'])->assertConflict();
+        $this->getJson('/api/v1/recepcion/preventas/'.$id)->assertJsonPath('data.revision', 2);
+        DB::table('existencias_lote')->update(['cantidad' => 0]);
+        $cobro = [...$this->datos(), 'solicitud_id' => '55555555-5555-4555-8555-555555555555', 'preventa_id' => $id, 'preventa_revision' => 2];
+        $this->postJson('/api/v1/recepcion/ventas', $cobro)->assertUnprocessable();
+        $this->assertDatabaseHas('carritos_venta', ['id' => $id, 'estado' => 'BORRADOR']);
+        $this->assertDatabaseCount('ventas_clinicas_salidas', 0);
+        $this->postJson('/api/v1/recepcion/preventas', [...$datos, 'solicitud_id' => '66666666-6666-4666-8666-666666666666', 'pagos' => [['metodo' => 'Efectivo', 'monto' => 10]]])->assertUnprocessable();
+    }
+
+    public function test_no_se_puede_cargar_una_preventa_sin_acceso_a_su_caja(): void
+    {
+        $id = $this->postJson('/api/v1/recepcion/preventas', [...$this->datos(), 'pagos' => []])->assertCreated()->json('data.id');
+        DB::table('cajas')->where('id', 1)->update(['activo' => false]);
+        $this->getJson('/api/v1/recepcion/preventas/'.$id)->assertForbidden();
     }
 
     public function test_venta_descuenta_stock_y_reintento_no_duplica(): void

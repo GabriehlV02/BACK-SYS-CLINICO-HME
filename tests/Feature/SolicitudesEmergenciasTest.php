@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Flows\Autenticacion\AccesoCompartido;
 use App\Flows\Farmacia\CatalogoCompartido;
+use App\Http\Middleware\AutorizarEmergencias;
 use App\Http\Middleware\RegistrarAuditoriaAccion;
 use App\Http\Middleware\VerificarSesionCompartida;
 use Illuminate\Auth\GenericUser;
@@ -25,7 +26,7 @@ class SolicitudesEmergenciasTest extends TestCase
 
     private function cuenta(): string
     {
-        $this->withoutMiddleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class]);
+        $this->withoutMiddleware([AutorizarEmergencias::class, VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class]);
         $this->actingAs(new GenericUser(['id' => '11111111-1111-4111-8111-111111111111', 'nombres' => 'Medico', 'apellidos' => 'QA']));
         Schema::create('roles_solicitud_qa', function (Blueprint $table): void {
             $table->string('codigo');
@@ -41,7 +42,7 @@ class SolicitudesEmergenciasTest extends TestCase
         return $this->postJson('/api/emergencias', ['cubiculo' => '6'])->assertCreated()->json('id');
     }
 
-    public function test_medicamento_es_orden_sin_cargo_y_enfermeria_registra_administraciones_sin_descargo(): void
+    public function test_medicamento_es_orden_sin_cargo_y_requiere_datos_de_inventario_para_administrar(): void
     {
         $id = $this->cuenta();
         $orden = ['id' => '22222222-2222-4222-8222-222222222222', 'tipo' => 'medicamento', 'titulo' => 'Medicamento QA', 'itemId' => 'item-1', 'dosis' => 'Dosis QA', 'via' => 'Via QA', 'frecuencia' => 'Frecuencia QA', 'duracion' => 'Duracion QA'];
@@ -50,9 +51,7 @@ class SolicitudesEmergenciasTest extends TestCase
         $this->assertDatabaseCount('solicitudes_estudios_emergencia', 0);
         $aplicacion = ['ordenId' => $orden['id'], 'revision' => 1, 'registroId' => '33333333-3333-4333-8333-333333333333', 'cantidad' => 1, 'observacion' => 'Administracion QA'];
         $url = "/api/emergencias/$id/aplicar-orden";
-        $this->postJson($url, $aplicacion)->assertOk()->assertJsonPath('ordenes.0.estado', 'aplicada')->assertJsonPath('registrosEnfermeria.0.tipo', 'medicamento')->assertJsonCount(0, 'consumos');
-        $this->postJson($url, $aplicacion)->assertOk()->assertJsonCount(1, 'registrosEnfermeria')->assertJsonCount(1, 'ordenes.0.aplicaciones');
-        $this->postJson($url, [...$aplicacion, 'registroId' => '44444444-4444-4444-8444-444444444444'])->assertOk()->assertJsonCount(2, 'registrosEnfermeria');
+        $this->postJson($url, $aplicacion)->assertUnprocessable();
         $this->assertDatabaseCount('cargos_atencion_emergencia', 0);
         $this->postJson("/api/emergencias/$id/cancelar-orden", ['ordenId' => $orden['id'], 'revision' => 1, 'motivo' => 'Suspension QA'])->assertOk()->assertJsonPath('ordenes.0.estado', 'cancelada');
         $this->postJson($url, [...$aplicacion, 'revision' => 2, 'registroId' => '55555555-5555-4555-8555-555555555555'])->assertUnprocessable();
@@ -80,6 +79,20 @@ class SolicitudesEmergenciasTest extends TestCase
         $this->assertDatabaseCount('estudios', 0);
     }
 
+    public function test_medico_define_y_actualiza_el_total_con_revision_y_sin_cargos(): void
+    {
+        $id = $this->cuenta();
+        $orden = ['id' => '22222222-2222-4222-8222-222222222222', 'tipo' => 'medicamento', 'titulo' => 'QA', 'totalAdministraciones' => 4];
+        $url = "/api/emergencias/$id/orden";
+        $this->postJson($url, [...$orden, 'totalAdministraciones' => 0])->assertUnprocessable();
+        $this->postJson($url, $orden)->assertOk()->assertJsonPath('ordenes.0.totalAdministraciones', 4);
+        $actualizada = [...$orden, 'revision' => 1, 'totalAdministraciones' => 2];
+        $this->postJson($url, $actualizada)->assertOk()->assertJsonPath('ordenes.0.revision', 2)->assertJsonPath('ordenes.0.totalAdministraciones', 2);
+        $this->postJson($url, $actualizada)->assertOk()->assertJsonCount(1, 'ordenes')->assertJsonCount(1, 'ordenes.0.historial');
+        $this->postJson($url, [...$actualizada, 'totalAdministraciones' => 3])->assertConflict();
+        $this->assertDatabaseCount('cargos_atencion_emergencia', 0);
+    }
+
     public function test_enfermeria_no_aplica_solicitudes_de_laboratorio_como_consumos(): void
     {
         $id = $this->cuenta();
@@ -98,6 +111,24 @@ class SolicitudesEmergenciasTest extends TestCase
         $this->postJson("/api/emergencias/solicitudes-estudios/$ordenId/recibir")->assertForbidden();
         $this->postJson("/api/emergencias/$id/orden", ['tipo' => 'medicamento', 'titulo' => 'Orden no autorizada'])->assertForbidden();
         $this->assertDatabaseHas('solicitudes_estudios_emergencia', ['id' => $ordenId, 'estado' => 'pendiente']);
+    }
+
+    public function test_indicaciones_generales_se_guardan_y_cumplen_sin_catalogo_ni_cargos(): void
+    {
+        $id = $this->cuenta();
+        $orden = ['id' => '22222222-2222-4222-8222-222222222222', 'tipo' => 'cuidado', 'titulo' => 'Indicación QA', 'indicaciones' => 'Detalle de la indicación QA'];
+        $this->postJson("/api/emergencias/$id/orden", $orden)->assertOk()->assertJsonPath('ordenes.0.indicaciones', $orden['indicaciones']);
+        $this->postJson("/api/emergencias/$id/orden", $orden)->assertOk()->assertJsonCount(1, 'ordenes');
+        $aplicacion = ['ordenId' => $orden['id'], 'revision' => 1, 'registroId' => '33333333-3333-4333-8333-333333333333', 'cantidad' => 1, 'observacion' => 'Cumplida QA'];
+        $url = "/api/emergencias/$id/aplicar-orden";
+        $this->postJson($url, [...$aplicacion, 'cantidad' => 2])->assertUnprocessable();
+        $this->postJson($url, $aplicacion)->assertOk()->assertJsonPath('ordenes.0.estado', 'aplicada')->assertJsonPath('registrosEnfermeria.0.tipo', 'cuidado')->assertJsonPath('registrosEnfermeria.0.observacion', 'Cumplida QA')->assertJsonCount(0, 'consumos');
+        $this->postJson($url, $aplicacion)->assertOk()->assertJsonCount(1, 'ordenes.0.aplicaciones')->assertJsonCount(1, 'registrosEnfermeria');
+        $this->getJson('/api/emergencias')->assertOk()->assertJsonPath('cuentas.0.ordenes.0.indicaciones', $orden['indicaciones']);
+        $this->assertDatabaseCount('cargos_atencion_emergencia', 0);
+        $this->mock(AccesoCompartido::class)->shouldReceive('exigir')->andThrow(new HttpException(403));
+        $this->postJson("/api/emergencias/$id/orden", [...$orden, 'id' => '44444444-4444-4444-8444-444444444444'])->assertForbidden();
+        $this->postJson($url, [...$aplicacion, 'registroId' => '44444444-4444-4444-8444-444444444444'])->assertForbidden();
     }
 
     public function test_migracion_recupera_solicitudes_pendientes_de_atenciones_activas(): void

@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Flows\Autenticacion\AccesoCompartido;
 use App\Flows\Emergencias\ProcedimientosInventario;
 use App\Flows\Farmacia\CatalogoCompartido;
+use App\Http\Middleware\AutorizarEmergencias;
 use App\Http\Middleware\RegistrarAuditoriaAccion;
 use App\Http\Middleware\VerificarSesionCompartida;
 use Illuminate\Auth\GenericUser;
@@ -115,7 +116,7 @@ class ProcedimientosEmergenciasTest extends TestCase
 
     private function autenticar(): void
     {
-        $this->withoutMiddleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class]);
+        $this->withoutMiddleware([AutorizarEmergencias::class, VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class]);
         $this->actingAs(new GenericUser(['id' => '11111111-1111-4111-8111-111111111111', 'nombres' => 'Enfermeria', 'apellidos' => 'QA']));
         $this->partialMock(AccesoCompartido::class, function ($mock): void {
             $mock->shouldReceive('exigir')->with('11111111-1111-4111-8111-111111111111', 'SIGNOS_VITALES_REGISTRAR')->andReturnNull();
@@ -199,6 +200,84 @@ class ProcedimientosEmergenciasTest extends TestCase
         $this->postJson($url, $this->datos())->assertUnprocessable();
         $this->postJson("/api/emergencias/$id/cierre", ['condicionEgreso' => 'vivo', 'causaEgreso' => 'hospitalaria'])->assertOk();
         $this->postJson($url, $this->datos())->assertUnprocessable();
+        $this->assertDatabaseCount('cargos_atencion_emergencia', 0);
+    }
+
+    private function prepararMedicamento(?int $total = 4, string $frecuencia = 'QA'): string
+    {
+        $id = $this->crearCuenta();
+        $this->mock(CatalogoCompartido::class)->shouldReceive('obtener')->andReturn([['id' => 'item-1', 'contableId' => 1, 'nombre' => 'MEDICAMENTO QA', 'tipo' => 'producto', 'unidad' => 'UNIDAD', 'precio' => 3.25]]);
+        $ingreso = json_decode(DB::table('emergencias')->where('id', $id)->value('datos_ingreso'), true) ?: [];
+        $ingreso['ordenes'] = [['id' => '77777777-7777-4777-8777-777777777777', 'tipo' => 'medicamento', 'titulo' => 'MEDICAMENTO QA', 'itemId' => 'item-1', 'revision' => 1, 'totalAdministraciones' => $total, 'frecuencia' => $frecuencia, 'estado' => 'pendiente', 'aplicaciones' => [], 'historial' => []]];
+        DB::table('emergencias')->where('id', $id)->update(['datos_ingreso' => json_encode($ingreso)]);
+
+        return $id;
+    }
+
+    private function administracion(int $numero = 1): array
+    {
+        return ['ordenId' => '77777777-7777-4777-8777-777777777777', 'revision' => 1, 'registroId' => sprintf('88888888-8888-4888-8888-%012d', $numero), 'itemId' => 'item-1', 'cantidad' => 1, 'almacenId' => 1, 'cantidadInventario' => 1];
+    }
+
+    public function test_administra_cuatro_veces_descontando_stock_y_cobrando_sin_duplicados(): void
+    {
+        $id = $this->prepararMedicamento();
+        $url = "/api/emergencias/$id/aplicar-orden";
+        for ($numero = 1; $numero <= 4; $numero++) {
+            $this->postJson($url, $this->administracion($numero))->assertOk()->assertJsonPath('ordenes.0.estado', $numero === 4 ? 'aplicada' : 'pendiente')->assertJsonCount($numero, 'ordenes.0.aplicaciones')->assertJsonCount($numero, 'consumos');
+            $this->postJson($url, $this->administracion($numero))->assertOk()->assertJsonCount($numero, 'ordenes.0.aplicaciones');
+        }
+        $this->postJson($url, $this->administracion(5))->assertUnprocessable();
+        $this->assertSame(100.0, (float) DB::connection('usuarios')->table('existencias_lote')->where('id', 1)->value('cantidad'));
+        $this->assertSame(1.0, (float) DB::connection('usuarios')->table('existencias_lote')->whereIn('id', [2, 3])->sum('cantidad'));
+        $this->assertSame(4, DB::connection('usuarios')->table('clinico_consumos_inventario')->count());
+        $this->assertDatabaseCount('cargos_atencion_emergencia', 4);
+        $this->getJson('/api/emergencias')->assertOk()->assertJsonPath('cuentas.0.ordenes.0.estado', 'aplicada')->assertJsonPath('cuentas.0.registrosEnfermeria.0.tipo', 'medicamento')->assertJsonPath('cuentas.0.consumos.0.precio', 3.25);
+        $this->postJson($url, [...$this->administracion(), 'cantidadInventario' => 2])->assertConflict();
+    }
+
+    public function test_dosis_unica_finaliza_al_administrar_y_recupera_el_movimiento(): void
+    {
+        $id = $this->prepararMedicamento(null, 'DOSIS ÚNICA');
+        $url = "/api/emergencias/$id/aplicar-orden";
+        $this->postJson($url, [...$this->administracion(), 'cantidadInventario' => 0.5])->assertOk()->assertJsonPath('ordenes.0.estado', 'aplicada')->assertJsonPath('consumos.0.cantidad', 0.5);
+        $this->postJson($url, $this->administracion(2))->assertUnprocessable();
+        $ingreso = json_decode(DB::table('emergencias')->where('id', $id)->value('datos_ingreso'), true);
+        $ingreso['consumos'] = [];
+        $ingreso['registrosEnfermeria'] = [];
+        $ingreso['ordenes'][0]['aplicaciones'] = [];
+        $ingreso['ordenes'][0]['estado'] = 'pendiente';
+        DB::table('emergencias')->where('id', $id)->update(['datos_ingreso' => json_encode($ingreso)]);
+        DB::table('cargos_atencion_emergencia')->delete();
+        DB::connection('usuarios')->table('clinico_consumos_inventario')->update(['sincronizado_en' => null]);
+        $this->postJson('/api/emergencias/recuperar-consumos-inventario')->assertOk();
+        $this->postJson($url, [...$this->administracion(), 'cantidadInventario' => 0.5])->assertOk()->assertJsonCount(1, 'ordenes.0.aplicaciones')->assertJsonPath('ordenes.0.estado', 'aplicada');
+        $this->assertSame(4.5, (float) DB::connection('usuarios')->table('existencias_lote')->whereIn('id', [2, 3])->sum('cantidad'));
+        $this->assertDatabaseCount('cargos_atencion_emergencia', 1);
+    }
+
+    public function test_administracion_bloquea_falta_de_stock_almacen_revision_y_receta_suspendida(): void
+    {
+        $id = $this->prepararMedicamento();
+        $url = "/api/emergencias/$id/aplicar-orden";
+        $this->postJson($url, [...$this->administracion(), 'cantidadInventario' => 6])->assertUnprocessable();
+        $this->postJson($url, [...$this->administracion(), 'almacenId' => 2])->assertForbidden();
+        $this->postJson($url, [...$this->administracion(), 'revision' => 2])->assertConflict();
+        $this->postJson($url, [...$this->administracion(), 'itemId' => 'item-2'])->assertUnprocessable();
+        $this->postJson("/api/emergencias/$id/cancelar-orden", ['ordenId' => $this->administracion()['ordenId'], 'revision' => 1, 'motivo' => 'QA'])->assertOk();
+        $this->postJson($url, [...$this->administracion(), 'revision' => 2])->assertUnprocessable();
+        $this->assertSame(5.0, (float) DB::connection('usuarios')->table('existencias_lote')->whereIn('id', [2, 3])->sum('cantidad'));
+        $this->assertSame(0, DB::connection('usuarios')->table('clinico_consumos_inventario')->count());
+        $this->assertDatabaseCount('cargos_atencion_emergencia', 0);
+    }
+
+    public function test_administracion_requiere_total_definido_y_permiso_de_enfermeria(): void
+    {
+        $id = $this->prepararMedicamento(null);
+        $url = "/api/emergencias/$id/aplicar-orden";
+        $this->postJson($url, $this->administracion())->assertUnprocessable();
+        $this->mock(AccesoCompartido::class)->shouldReceive('exigir')->andThrow(new HttpException(403));
+        $this->postJson($url, $this->administracion())->assertForbidden();
         $this->assertDatabaseCount('cargos_atencion_emergencia', 0);
     }
 

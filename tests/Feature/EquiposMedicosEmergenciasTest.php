@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Flows\Autenticacion\AccesoCompartido;
 use App\Flows\Farmacia\CatalogoCompartido;
+use App\Http\Middleware\AutorizarEmergencias;
 use App\Http\Middleware\RegistrarAuditoriaAccion;
 use App\Http\Middleware\VerificarSesionCompartida;
 use Illuminate\Auth\GenericUser;
@@ -37,7 +38,7 @@ class EquiposMedicosEmergenciasTest extends TestCase
 
     private function prepararEquipos(): string
     {
-        $this->withoutMiddleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class]);
+        $this->withoutMiddleware([AutorizarEmergencias::class, VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class]);
         $this->actingAs(new GenericUser(['id' => '11111111-1111-4111-8111-111111111111', 'nombres' => 'Enfermeria', 'apellidos' => 'QA']));
         $this->mock(AccesoCompartido::class)->shouldReceive('exigir')->with('11111111-1111-4111-8111-111111111111', 'SIGNOS_VITALES_REGISTRAR')->andReturnNull();
         $this->mock(CatalogoCompartido::class)->shouldReceive('obtener')->andReturn([
@@ -112,7 +113,7 @@ class EquiposMedicosEmergenciasTest extends TestCase
 
     public function test_modalidad_persistida_controla_consumos_y_conserva_tarifa_del_cargo(): void
     {
-        $this->withoutMiddleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class]);
+        $this->withoutMiddleware([AutorizarEmergencias::class, VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class]);
         $this->freezeTime();
         $this->mock(CatalogoCompartido::class)->shouldReceive('obtener')->andReturn([
             ['id' => 'servicio-1', 'codigo' => 'SRV-1', 'nombre' => 'Monitor QA', 'tipo' => 'servicio', 'tipoServicio' => 'EQUIPOS MEDICOS', 'modalidadCobro' => 'POR_HORA', 'unidad' => null, 'precio' => 40],
@@ -138,7 +139,7 @@ class EquiposMedicosEmergenciasTest extends TestCase
 
     public function test_aplica_orden_por_hora_sin_depender_de_la_unidad_de_medida(): void
     {
-        $this->withoutMiddleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class]);
+        $this->withoutMiddleware([AutorizarEmergencias::class, VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class]);
         Schema::create('roles_equipos_prueba', function (Blueprint $table): void {
             $table->string('codigo');
             $table->string('nombre');

@@ -106,24 +106,24 @@ class DocumentosHistoriaClinicaController
             ->where('emergencias.id', $emergencia)
             ->first(['atenciones.paciente_id']);
         abort_unless($atencion, 404);
-        abort_unless($atencion->paciente_id, 422, 'Vincula la atención con la ficha del paciente antes de guardar el reporte en su historia clínica.');
 
         $datos = $request->validate([
             'archivo' => ['required', 'file', 'mimes:pdf', 'max:51200'],
             'titulo' => ['required', 'string', 'max:180'],
             'periodo_desde' => ['nullable', 'string', 'max:40'],
+            'tipo' => ['sometimes', 'in:reporte_emergencias,hoja_atencion_emergencia'],
             'periodo_hasta' => ['nullable', 'string', 'max:40'],
         ]);
 
         $id = (string) Str::uuid();
         $archivo = $datos['archivo'];
-        $ruta = $archivo->store("historias-clinicas/{$atencion->paciente_id}/emergencias", 'local');
+        $ruta = $archivo->store("historias-clinicas/emergencias/{$emergencia}", 'local');
         abort_unless($ruta, 500, 'No se pudo guardar el PDF del reporte.');
 
         try {
             DB::table('documentos_historia_clinica')->insert([
                 'id' => $id, 'paciente_id' => $atencion->paciente_id, 'emergencia_id' => $emergencia,
-                'referencia_id' => null, 'tipo' => 'reporte_emergencias', 'titulo' => $datos['titulo'],
+                'referencia_id' => null, 'tipo' => $datos['tipo'] ?? 'reporte_emergencias', 'titulo' => $datos['titulo'],
                 'nombre_archivo' => $archivo->getClientOriginalName(), 'ruta' => $ruta,
                 'mime' => $archivo->getMimeType() ?: 'application/pdf',
                 'periodo_desde' => $datos['periodo_desde'] ?? null, 'periodo_hasta' => $datos['periodo_hasta'] ?? null,

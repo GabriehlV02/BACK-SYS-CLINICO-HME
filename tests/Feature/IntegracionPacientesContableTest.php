@@ -10,6 +10,11 @@ class IntegracionPacientesContableTest extends TestCase
 {
     use RefreshDatabase;
 
+    protected function beforeRefreshingDatabase(): void
+    {
+        $this->prepararReferenciasContablesDePrueba();
+    }
+
     public function test_ambos_accesos_comparten_registro_y_validacion_de_ci(): void
     {
         config(['services.contable.token' => str_repeat('x', 48)]);

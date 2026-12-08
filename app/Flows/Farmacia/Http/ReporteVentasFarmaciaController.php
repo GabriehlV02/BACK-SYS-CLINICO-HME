@@ -30,7 +30,14 @@ class ReporteVentasFarmaciaController
 
         $ventas = $db->table('carritos_venta as v')
             ->leftJoin('clientes as c', 'c.id', '=', 'v.cliente_id')
-            ->where('v.estado', 'COMPLETADA')->where('v.observaciones', 'Origen: farmacia')
+            ->where('v.estado', 'COMPLETADA')->where(function ($query): void {
+                $query->where('v.observaciones', 'Origen: farmacia')
+                    ->orWhere(function ($legacy): void {
+                        $legacy->where('v.observaciones', 'Origen: recepción clínica')
+                            ->whereExists(fn ($caja) => $caja->selectRaw('1')->from('cajas as caja_farmacia')->whereColumn('caja_farmacia.id', 'v.caja_id')->whereRaw('UPPER(caja_farmacia.nombre) LIKE ?', ['%FARMACIA%']))
+                            ->whereNotExists(fn ($detalle) => $detalle->selectRaw('1')->from('carrito_venta_detalles as ds')->whereColumn('ds.carrito_venta_id', 'v.id')->where('ds.tipo_item', 'Servicio'));
+                    });
+            })
             ->whereDate('v.cobrada_en', '>=', $datos['fecha_desde'])
             ->whereDate('v.cobrada_en', '<=', $datos['fecha_hasta'])
             ->orderByDesc('v.cobrada_en')

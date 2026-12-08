@@ -14,6 +14,11 @@ class IntegracionContableTest extends TestCase
 {
     use RefreshDatabase;
 
+    protected function beforeRefreshingDatabase(): void
+    {
+        $this->prepararReferenciasContablesDePrueba();
+    }
+
     private function central(): array
     {
         $this->aislarUsuarios();
@@ -86,16 +91,51 @@ class IntegracionContableTest extends TestCase
         return $this->postJson('/api/login', ['usuario' => 'central', 'password' => 'ClaveCompartida1'])->assertOk()->json('token');
     }
 
+    public function test_devoluciones_usan_el_permiso_clinico_de_farmacia_con_una_sesion_real(): void
+    {
+        $ids = $this->central();
+        $token = $this->login();
+        $this->withToken($token)->getJson('/api/v1/farmacia/devoluciones/almacenes')->assertForbidden();
+        $schema = Schema::connection('usuarios');
+        $schema->create('sucursales_inventario', function (Blueprint $t): void {
+            $t->id();
+            $t->string('nombre');
+            $t->boolean('activo');
+        });
+        $schema->create('almacenes_inventario', function (Blueprint $t): void {
+            $t->id();
+            $t->unsignedBigInteger('sucursal_id');
+            $t->string('nombre');
+            $t->boolean('activo');
+        });
+        $db = DB::connection('usuarios');
+        $permiso = (string) Str::uuid();
+        $db->table('permisos')->insert(['id' => $permiso, 'sistema_id' => $ids['sistema'], 'codigo' => 'FARMACIA_GESTIONAR', 'activo' => true]);
+        $db->table('permiso_rol')->insert(['rol_id' => $ids['rol'], 'permiso_id' => $permiso]);
+        $db->table('sucursales_inventario')->insert(['id' => 1, 'nombre' => 'HOSPITAL', 'activo' => true]);
+        $db->table('almacenes_inventario')->insert(['id' => 1, 'sucursal_id' => 1, 'nombre' => 'FARMACIA', 'activo' => true]);
+        $this->withToken($token)->getJson('/api/v1/farmacia/devoluciones/almacenes')->assertOk()->assertJsonPath('data.0.nombre', 'FARMACIA');
+        $db->table('permisos')->where('id', $permiso)->update(['activo' => false]);
+        $this->withToken($token)->getJson('/api/v1/farmacia/devoluciones/almacenes')->assertForbidden();
+        $this->withToken($token)->getJson('/api/v1/farmacia/devoluciones')->assertForbidden();
+        $this->withToken($token)->postJson('/api/v1/farmacia/devoluciones', [])->assertForbidden();
+    }
+
     public function test_reporte_de_farmacia_exige_permiso_y_solo_incluye_sus_ventas(): void
     {
         $ids = $this->central();
         $schema = Schema::connection('usuarios');
+        $schema->create('cajas', function (Blueprint $t): void {
+            $t->id();
+            $t->string('nombre');
+        });
         $schema->create('clientes', function (Blueprint $t): void {
             $t->uuid('id')->primary();
             $t->string('nombre_razon_social');
         });
         $schema->create('carritos_venta', function (Blueprint $t): void {
             $t->uuid('id')->primary();
+            $t->unsignedBigInteger('caja_id')->nullable();
             $t->uuid('cliente_id');
             $t->string('codigo');
             $t->string('estado');
@@ -105,6 +145,7 @@ class IntegracionContableTest extends TestCase
         });
         $schema->create('carrito_venta_detalles', function (Blueprint $t): void {
             $t->uuid('id')->primary();
+            $t->string('tipo_item')->nullable();
             $t->uuid('carrito_venta_id');
             $t->string('codigo_item')->nullable();
             $t->string('nombre_item');
@@ -250,6 +291,7 @@ class IntegracionContableTest extends TestCase
         $schema->create('existencias_lote', function (Blueprint $t): void {
             $t->integer('id')->primary();
             $t->integer('lote_id');
+            $t->integer('almacen_id')->nullable();
             $t->decimal('cantidad', 12, 3);
         });
         $schema->create('servicios', function (Blueprint $t): void {
@@ -259,6 +301,7 @@ class IntegracionContableTest extends TestCase
             $t->integer('categoria_id');
             $t->integer('unidad_id');
             $t->decimal('precio_venta', 12, 2);
+            $t->string('modalidad_cobro')->nullable();
             $t->string('estado');
         });
         $db = DB::connection('usuarios');
@@ -273,6 +316,26 @@ class IntegracionContableTest extends TestCase
         $this->getJson('/api/catalogo')->assertUnauthorized();
         $token = $this->login();
         $this->withToken($token)->getJson('/api/catalogo')->assertOk()->assertJsonCount(2, 'data')->assertJsonPath('data.0.id', 'item-1')->assertJsonPath('data.0.precio', 12.5)->assertJsonPath('data.0.stock', 5.375)->assertJsonPath('data.1.id', 'servicio-1')->assertJsonPath('data.1.precio', 55)->assertJsonPath('data.1.tipoServicio', 'Servicio');
+        $schema->create('sucursales_inventario', function (Blueprint $t): void {
+            $t->id();
+            $t->boolean('activo');
+        });
+        $schema->create('almacenes_inventario', function (Blueprint $t): void {
+            $t->id();
+            $t->unsignedBigInteger('sucursal_id');
+            $t->boolean('activo');
+        });
+        $db->table('sucursales_inventario')->insert(['id' => 1, 'activo' => true]);
+        $db->table('almacenes_inventario')->insert([['id' => 1, 'sucursal_id' => 1, 'activo' => true], ['id' => 2, 'sucursal_id' => 1, 'activo' => true]]);
+        $db->table('existencias_lote')->where('id', 1)->update(['almacen_id' => 1]);
+        $db->table('existencias_lote')->where('id', 2)->update(['almacen_id' => 2]);
+        $this->withToken($token)->getJson('/api/catalogo?almacen_id=1&solo_vendibles=1')->assertOk()->assertJsonPath('data.0.stock', 2.125);
+        $this->withToken($token)->getJson('/api/catalogo?almacen_id=2&solo_vendibles=1')->assertOk()->assertJsonPath('data.0.stock', 3.25);
+        $db->table('lotes_items')->where('id', 1)->update(['vencimiento' => now()->subDay()->toDateString()]);
+        $this->withToken($token)->getJson('/api/catalogo?almacen_id=1&solo_vendibles=1')->assertOk()->assertJsonPath('data.0.stock', 0)->assertJsonPath('data.0.fechaVencimiento', null);
+        $db->table('lotes_items')->insert(['id' => 2, 'item_id' => 1, 'vencimiento' => now()->toDateString()]);
+        $db->table('existencias_lote')->insert(['id' => 3, 'lote_id' => 2, 'almacen_id' => 1, 'cantidad' => 4]);
+        $this->withToken($token)->getJson('/api/catalogo?almacen_id=1&solo_vendibles=1')->assertOk()->assertJsonPath('data.0.stock', 4);
         $db->table('items_inventario')->where('id', 1)->update(['nombre_comercial' => 'Nombre actualizado']);
         $this->withToken($token)->getJson('/api/emergencias/catalogo')->assertOk()->assertJsonPath('0.nombre', 'Nombre actualizado');
         $db->table('servicios')->where('id', 1)->update(['estado' => 'INACTIVO']);
@@ -282,15 +345,6 @@ class IntegracionContableTest extends TestCase
         $this->assertSame(1, $db->table('items_inventario')->count());
 
         // La misma cuenta restringida conserva el alcance contable al entrar al clínico.
-        $schema->create('sucursales_inventario', function (Blueprint $t): void {
-            $t->id();
-            $t->boolean('activo')->default(true);
-        });
-        $schema->create('almacenes_inventario', function (Blueprint $t): void {
-            $t->id();
-            $t->integer('sucursal_id');
-            $t->boolean('activo')->default(true);
-        });
         $schema->create('sucursal_usuario', function (Blueprint $t): void {
             $t->uuid('usuario_id');
             $t->integer('sucursal_id');
@@ -299,9 +353,7 @@ class IntegracionContableTest extends TestCase
             $t->uuid('usuario_id');
             $t->integer('almacen_id');
         });
-        $schema->table('existencias_lote', fn (Blueprint $t) => $t->integer('almacen_id')->nullable());
-        $db->table('sucursales_inventario')->insert(['id' => 1]);
-        $db->table('almacenes_inventario')->insert([['id' => 1, 'sucursal_id' => 1], ['id' => 2, 'sucursal_id' => 1]]);
+        $db->table('existencias_lote')->where('id', 3)->delete();
         $db->table('sucursal_usuario')->insert(['usuario_id' => $ids['usuario'], 'sucursal_id' => 1]);
         $db->table('almacen_usuario')->insert(['usuario_id' => $ids['usuario'], 'almacen_id' => 1]);
         $db->table('existencias_lote')->where('id', 1)->update(['almacen_id' => 1]);
@@ -309,6 +361,7 @@ class IntegracionContableTest extends TestCase
         $db->table('roles')->where('id', $ids['rol'])->update(['codigo' => 'OPERADOR']);
         $this->withToken($token)->getJson('/api/catalogo')->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.stock', 2.125);
         $this->withToken($token)->getJson('/api/emergencias/catalogo')->assertOk()->assertJsonPath('0.stock', 2.125);
+        $this->withToken($token)->getJson('/api/catalogo?almacen_id=2&solo_vendibles=1')->assertForbidden();
         $db->table('almacen_usuario')->delete();
         $this->withToken($token)->getJson('/api/catalogo')->assertOk()->assertJsonCount(0, 'data');
         $db->table('almacen_usuario')->insert(['usuario_id' => $ids['usuario'], 'almacen_id' => 1]);

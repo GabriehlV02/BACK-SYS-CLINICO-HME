@@ -21,14 +21,18 @@ class AsignacionEstudiosTest extends TestCase
 {
     use RefreshDatabase;
 
+    protected function beforeRefreshingDatabase(): void
+    {
+        $this->prepararReferenciasContablesDePrueba();
+    }
+
     private function preparar(): array
     {
         $this->withoutMiddleware(VerificarSesionCompartida::class);
         Storage::fake('local');
         $medico = $this->prepararAgendaDePrueba('Ana', 'Medica');
         $otro = $this->prepararAgendaDePrueba('Otro', 'Medico');
-        Schema::connection('usuarios')->create('usuarios_sistema', function (Blueprint $table): void {
-            $table->uuid('id')->primary();
+        Schema::connection('usuarios')->table('usuarios_sistema', function (Blueprint $table): void {
             $table->string('estado');
             $table->string('tipo_usuario');
         });

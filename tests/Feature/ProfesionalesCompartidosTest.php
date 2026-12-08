@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Http\Middleware\AutorizarEmergencias;
 use App\Http\Middleware\VerificarSesionCompartida;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -14,10 +15,15 @@ class ProfesionalesCompartidosTest extends TestCase
 {
     use RefreshDatabase;
 
+    protected function beforeRefreshingDatabase(): void
+    {
+        $this->prepararReferenciasContablesDePrueba();
+    }
+
     private function catalogo(): string
     {
         $this->travelTo(Carbon::parse('2026-10-30 07:00', 'America/La_Paz'));
-        $this->withoutMiddleware(VerificarSesionCompartida::class);
+        $this->withoutMiddleware([AutorizarEmergencias::class, VerificarSesionCompartida::class]);
         $this->aislarUsuarios();
         Schema::connection('usuarios')->create('tipos_inventario', function (Blueprint $t): void {
             $t->id();

@@ -15,6 +15,11 @@ class DocumentosConsultaTest extends TestCase
 {
     use RefreshDatabase;
 
+    protected function beforeRefreshingDatabase(): void
+    {
+        $this->prepararReferenciasContablesDePrueba();
+    }
+
     public function test_archiva_el_pdf_de_la_cita_y_lo_recupera_desde_la_historia_del_paciente(): void
     {
         Storage::fake('local');

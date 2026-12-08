@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Http\Controllers\VentaProductosRecepcionController;
+use App\Http\Middleware\AutorizarEmergencias;
 use App\Http\Middleware\VerificarSesionCompartida;
 use Illuminate\Auth\GenericUser;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -14,9 +15,14 @@ class VinculosPacientesTest extends TestCase
 {
     use RefreshDatabase;
 
+    protected function beforeRefreshingDatabase(): void
+    {
+        $this->prepararReferenciasContablesDePrueba();
+    }
+
     private function paciente(string $ci = 'VINC-123'): array
     {
-        $this->withoutMiddleware(VerificarSesionCompartida::class);
+        $this->withoutMiddleware([AutorizarEmergencias::class, VerificarSesionCompartida::class]);
 
         return $this->postJson('/api/v1/pacientes', ['nombres' => 'Prueba', 'apellido_paterno' => 'Vinculo', 'apellido_materno' => 'Clinico', 'ci' => $ci,
             'fecha_nacimiento' => '1990-01-01', 'genero' => 'Femenino', 'pais' => 'Bolivia', 'departamento' => 'Cochabamba', 'como_se_entero' => 'Otro'])
@@ -55,7 +61,8 @@ class VinculosPacientesTest extends TestCase
         $this->assertDatabaseHas('atenciones', ['id' => $atencion, 'paciente_id' => $paciente['id']]);
         $provisional = $this->postJson('/api/emergencias', ['cubiculo' => '2'])->assertCreated()->assertJsonPath('pacienteId', null)->json('id');
         $this->postJson('/api/emergencias/'.$id.'/cierre', ['condicionEgreso' => 'vivo', 'causaEgreso' => 'hospitalaria'])->assertOk();
-        $this->postJson('/api/emergencias/'.$provisional.'/identidad', ['revision' => 1, 'documento' => $paciente['ci']])
+        $revision = crc32(DB::table('emergencias')->where('id', $provisional)->value('datos_ingreso'));
+        $this->postJson('/api/emergencias/'.$provisional.'/identidad', ['revision' => $revision, 'documento' => $paciente['ci']])
             ->assertOk()->assertJsonPath('pacienteId', $paciente['id']);
         $this->assertDatabaseCount('pacientes', 1);
     }
@@ -65,7 +72,7 @@ class VinculosPacientesTest extends TestCase
         $paciente = $this->paciente();
         $id = $this->postJson('/api/emergencias', ['cubiculo' => '1'])->assertCreated()->json('id');
         $respuesta = $this->postJson("/api/emergencias/{$id}/identidad", [
-            'revision' => 1, 'pacienteId' => $paciente['id'], 'nombres' => 'Prueba', 'apellidos' => 'Vinculo Clinico',
+            'revision' => crc32(DB::table('emergencias')->where('id', $id)->value('datos_ingreso')), 'pacienteId' => $paciente['id'], 'nombres' => 'Prueba', 'apellidos' => 'Vinculo Clinico',
             'documento' => 'VINC-123', 'nit' => '', 'complemento' => '', 'observaciones' => str_repeat('a', 250),
             'telefono' => '70000002', 'cambiosPaciente' => ['telefono' => '70000002'],
         ])->assertOk()->assertJsonPath('pacienteId', $paciente['id'])->assertJsonPath('identidad.telefono', '70000002');
@@ -84,7 +91,7 @@ class VinculosPacientesTest extends TestCase
 
     public function test_registro_completo_vincula_una_emergencia_provisional_del_mismo_ci(): void
     {
-        $this->withoutMiddleware(VerificarSesionCompartida::class);
+        $this->withoutMiddleware([AutorizarEmergencias::class, VerificarSesionCompartida::class]);
         $id = $this->postJson('/api/emergencias', ['cubiculo' => '1', 'identidad' => ['documento' => 'VINC-123']])->assertCreated()->assertJsonPath('pacienteId', null)->json('id');
         $paciente = $this->paciente();
         $this->getJson('/api/emergencias')->assertOk()->assertJsonPath('cuentas.0.pacienteId', $paciente['id']);

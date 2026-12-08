@@ -7,14 +7,22 @@ use Illuminate\Support\Facades\DB;
 
 class CatalogoCompartido
 {
-    public function obtener(): array
+    public function obtener(?int $almacenId = null, bool $soloVendibles = false): array
     {
         $db = DB::connection('usuarios');
         $almacenes = app(AccesoCompartido::class)->almacenesPermitidos();
+        if ($almacenId !== null) {
+            abort_unless($almacenes === null || in_array($almacenId, $almacenes, true), 403, 'No tienes acceso al almacén seleccionado.');
+            abort_unless($db->table('almacenes_inventario as a')->join('sucursales_inventario as s', 's.id', '=', 'a.sucursal_id')->where('a.id', $almacenId)->where('a.activo', true)->where('s.activo', true)->exists(), 422, 'El almacén seleccionado no está activo.');
+            $almacenes = [$almacenId];
+        }
         $existencias = $db->table('existencias_lote as e')->join('lotes_items as l', 'l.id', '=', 'e.lote_id')
             ->when($almacenes !== null, fn ($q) => $q->whereIn('e.almacen_id', $almacenes))
-            ->selectRaw('l.item_id, SUM(e.cantidad) as cantidad')->groupBy('l.item_id')->pluck('cantidad', 'item_id');
+            ->selectRaw($soloVendibles
+                ? 'l.item_id, SUM(CASE WHEN e.cantidad > 0 AND (l.vencimiento IS NULL OR l.vencimiento >= ?) THEN e.cantidad ELSE 0 END) as cantidad'
+                : 'l.item_id, SUM(e.cantidad) as cantidad', $soloVendibles ? [now()->toDateString()] : [])->groupBy('l.item_id')->pluck('cantidad', 'item_id');
         $vencimientos = $db->table('existencias_lote as e')->join('lotes_items as l', 'l.id', '=', 'e.lote_id')
+            ->when($soloVendibles, fn ($q) => $q->whereDate('l.vencimiento', '>=', now()->toDateString()))
             ->where('e.cantidad', '>', 0)->whereNotNull('l.vencimiento')
             ->when($almacenes !== null, fn ($q) => $q->whereIn('e.almacen_id', $almacenes))
             ->selectRaw('l.item_id, MIN(l.vencimiento) as fecha_vencimiento')->groupBy('l.item_id')->pluck('fecha_vencimiento', 'item_id');

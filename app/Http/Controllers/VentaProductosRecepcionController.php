@@ -125,6 +125,33 @@ class VentaProductosRecepcionController extends Controller
 
     public function store(Request $request, AccesoCompartido $acceso): JsonResponse
     {
+        return $this->registrar($request, $acceso, false);
+    }
+
+    public function preventa(Request $request, AccesoCompartido $acceso): JsonResponse
+    {
+        return $this->registrar($request, $acceso, true);
+    }
+
+    public function consultarPreventa(Request $request, string $preventa, AccesoCompartido $acceso): JsonResponse
+    {
+        $admin = $this->autorizar($request, $acceso);
+        $db = $acceso->conexion();
+        $registro = $db->table('preventas_clinicas as p')->join('carritos_venta as v', 'v.id', '=', 'p.id')->where('p.id', $preventa)->first(['p.*', 'v.caja_id', 'v.estado', 'v.codigo', 'v.cliente_id']) ?? abort(404);
+        abort_unless($this->cajas($db, $request->user()->id, $admin)->where('c.id', $registro->caja_id)->exists(), 403);
+        abort_unless($registro->estado === 'BORRADOR', 409, 'Esta preventa ya fue cobrada o anulada.');
+        $datos = json_decode($registro->datos, true, 512, JSON_THROW_ON_ERROR);
+        $almacen = $db->table('almacen_caja as ac')->join('almacenes_inventario as a', 'a.id', '=', 'ac.almacen_id')->where('ac.caja_id', $registro->caja_id)->where('a.id', $datos['almacen_id'])->where('a.activo', true);
+        if (! $admin) {
+            $almacen->whereExists(fn ($q) => $q->selectRaw('1')->from('almacen_usuario as au')->whereColumn('au.almacen_id', 'a.id')->where('au.usuario_id', $request->user()->id));
+        }
+        abort_unless($almacen->exists(), 403, 'No tienes acceso al almacén de esta preventa.');
+
+        return response()->json(['data' => [...$datos, 'id' => $registro->id, 'codigo' => $registro->codigo, 'revision' => $registro->revision]])->header('Cache-Control', 'no-store');
+    }
+
+    private function registrar(Request $request, AccesoCompartido $acceso, bool $esPreventa): JsonResponse
+    {
         $admin = $this->autorizar($request, $acceso);
         if ($request->boolean('usar_asignacion_usuario')) {
             $asignaciones = $this->asignacionesVenta($acceso->conexion(), $request->user()->id);
@@ -135,7 +162,9 @@ class VentaProductosRecepcionController extends Controller
         }
         $datos = $request->validate([
             'solicitud_id' => ['required', 'uuid'], 'cliente_id' => ['required_unless:origen,cocina', 'nullable', 'uuid'],
-            'origen' => ['sometimes', Rule::in(['cocina'])],
+            'origen' => ['sometimes', Rule::in(['cocina', 'farmacia'])],
+            'preventa_id' => ['nullable', 'uuid'],
+            'preventa_revision' => ['required_with:preventa_id', 'integer', 'min:1'],
             'a_cuenta' => ['sometimes', 'boolean'],
             'usuario_deudor_id' => ['required_if:a_cuenta,true', 'nullable', 'uuid'],
             'caja_id' => ['required', 'integer'], 'almacen_id' => ['required', 'integer'],
@@ -157,8 +186,11 @@ class VentaProductosRecepcionController extends Controller
         if ($aCuenta && count($datos['pagos']) > 0) {
             throw ValidationException::withMessages(['pagos' => 'La venta a cuenta no debe incluir pagos.']);
         }
-        if (! $aCuenta && count($datos['pagos']) === 0) {
+        if (! $esPreventa && ! $aCuenta && count($datos['pagos']) === 0) {
             throw ValidationException::withMessages(['pagos' => 'Registra el pago de la venta.']);
+        }
+        if ($esPreventa && ($aCuenta || count($datos['pagos']) > 0)) {
+            throw ValidationException::withMessages(['pagos' => 'La preventa no debe registrar pagos ni deudas.']);
         }
         foreach ($datos['detalles'] as $linea) {
             if (($datos['origen'] ?? null) === 'cocina' && isset($linea['servicio_id'])) {
@@ -174,9 +206,9 @@ class VentaProductosRecepcionController extends Controller
             $datos['cliente_id'] = 'f02bce78-9354-4dce-b8cf-23974c16ee34';
         }
         $huella = hash('sha256', json_encode($datos, JSON_THROW_ON_ERROR));
-        $venta = $db->transaction(function () use ($db, $datos, $usuarioId, $admin, $huella, $aCuenta) {
+        $venta = $db->transaction(function () use ($db, $datos, $usuarioId, $admin, $huella, $aCuenta, $esPreventa) {
             $db->table('usuarios_sistema')->where('id', $usuarioId)->lockForUpdate()->first();
-            $existente = $db->table('ventas_clinicas_solicitudes')->where('solicitud_id', $datos['solicitud_id'])->first();
+            $existente = $esPreventa ? null : $db->table('ventas_clinicas_solicitudes')->where('solicitud_id', $datos['solicitud_id'])->first();
             if ($existente) {
                 abort_unless($existente->usuario_id === $usuarioId && hash_equals($existente->huella, $huella), 409, 'Esta solicitud ya fue utilizada con otros datos.');
 
@@ -188,6 +220,22 @@ class VentaProductosRecepcionController extends Controller
                 ->where('ac.caja_id', $caja->id)->where('a.id', $datos['almacen_id'])->where('a.activo', true)->where('a.sucursal_id', $caja->sucursal_id)
                 ->when(! $admin, fn ($q) => $q->whereExists(fn ($q) => $q->selectRaw('1')->from('almacen_usuario as au')->whereColumn('au.almacen_id', 'a.id')->where('au.usuario_id', $usuarioId)))->first();
             abort_unless($almacen, 403, 'No tienes acceso al almacén seleccionado.');
+            if ($esPreventa) {
+                $reintento = $db->table('preventas_clinicas')->where(fn ($q) => $q->where('solicitud_id', $datos['solicitud_id'])->orWhere('ultima_solicitud_id', $datos['solicitud_id']))->first();
+                if ($reintento) {
+                    abort_unless($reintento->actualizado_por === $usuarioId && hash_equals($reintento->huella, $huella), 409, 'Esta solicitud ya fue utilizada con otros datos.');
+
+                    return $db->table('carritos_venta')->where('id', $reintento->id)->first();
+                }
+            }
+            $preventa = null;
+            $registroPreventa = null;
+            if (! empty($datos['preventa_id'])) {
+                $registroPreventa = $db->table('preventas_clinicas')->where('id', $datos['preventa_id'])->lockForUpdate()->first() ?? abort(404);
+                $preventa = $db->table('carritos_venta')->where('id', $registroPreventa->id)->lockForUpdate()->first() ?? abort(404);
+                abort_unless($preventa->estado === 'BORRADOR' && (int) $registroPreventa->revision === (int) $datos['preventa_revision'], 409, 'La preventa cambió o ya fue cobrada. Vuelve a cargarla.');
+                abort_unless((int) $preventa->caja_id === (int) $caja->id && $preventa->cliente_id === $datos['cliente_id'], 422, 'Conserva el paciente y la caja de esta preventa.');
+            }
             if ($aCuenta) {
                 $deudor = $db->table('usuarios_sistema')->where('id', $datos['usuario_deudor_id'])
                     ->where('estado', 'ACTIVO')->where('tipo_usuario', 'EMPRESA')->first();
@@ -270,7 +318,7 @@ class VentaProductosRecepcionController extends Controller
                 throw ValidationException::withMessages(['descuento' => 'El descuento supera el total.']);
             }
             $pagado = collect($datos['pagos'])->sum(fn ($p) => (int) round((float) $p['monto'] * 100));
-            if (! $aCuenta && $pagado < $subtotal - $descuento) {
+            if (! $esPreventa && ! $aCuenta && $pagado < $subtotal - $descuento) {
                 throw ValidationException::withMessages(['pagos' => 'El pago no cubre el total.']);
             }
             $efectivo = collect($datos['pagos'])->where('metodo', 'Efectivo')->sum(fn ($p) => (int) round((float) $p['monto'] * 100));
@@ -281,9 +329,18 @@ class VentaProductosRecepcionController extends Controller
             while ($db->table('carritos_venta')->where('usuario_sistema_id', $usuarioId)->where('codigo', $codigo)->exists()) {
                 $codigo = 'VTA-'.str_pad((string) ((int) substr($codigo, 4) + 1), 8, '0', STR_PAD_LEFT);
             }
-            $ventaId = (string) Str::uuid();
+            $ventaId = $preventa?->id ?? (string) Str::uuid();
+            $codigo = $preventa && $preventa->usuario_sistema_id === $usuarioId ? $preventa->codigo : $codigo;
             $ahora = now();
-            $db->table('carritos_venta')->insert(['id' => $ventaId, 'codigo' => $codigo, 'cliente_id' => $datos['cliente_id'], 'usuario_sistema_id' => $usuarioId, 'sucursal_id' => $caja->sucursal_id, 'caja_id' => $caja->id, 'estado' => $aCuenta ? 'A_CUENTA' : 'COMPLETADA', 'moneda' => 'BOB', 'subtotal' => $subtotal / 100, 'descuento' => $descuento / 100, 'total' => ($subtotal - $descuento) / 100, 'observaciones' => ($datos['origen'] ?? null) === 'cocina' ? 'Origen: cocina' : 'Origen: recepción clínica', 'cobrada_en' => $aCuenta ? null : $ahora, 'created_at' => $ahora, 'updated_at' => $ahora]);
+            $cabecera = ['codigo' => $codigo, 'cliente_id' => $datos['cliente_id'], 'usuario_sistema_id' => $usuarioId, 'sucursal_id' => $caja->sucursal_id, 'caja_id' => $caja->id, 'estado' => $esPreventa ? 'BORRADOR' : ($aCuenta ? 'A_CUENTA' : 'COMPLETADA'), 'moneda' => 'BOB', 'subtotal' => $subtotal / 100, 'descuento' => $descuento / 100, 'total' => ($subtotal - $descuento) / 100, 'observaciones' => $preventa?->observaciones ?? match ($datos['origen'] ?? '') {
+                'cocina' => 'Origen: cocina', 'farmacia' => 'Origen: farmacia', default => 'Origen: recepción clínica'
+            }, 'cobrada_en' => ($aCuenta || $esPreventa) ? null : $ahora, 'updated_at' => $ahora];
+            if ($preventa) {
+                $db->table('carritos_venta')->where('id', $ventaId)->update($cabecera);
+                $db->table('carrito_venta_detalles')->where('carrito_venta_id', $ventaId)->delete();
+            } else {
+                $db->table('carritos_venta')->insert([...$cabecera, 'id' => $ventaId, 'created_at' => $ahora]);
+            }
             if ($aCuenta) {
                 $db->table('cocina_cuentas')->insert([
                     'venta_id' => $ventaId, 'usuario_id' => $deudor->id,
@@ -299,7 +356,7 @@ class VentaProductosRecepcionController extends Controller
                     $detalleId = (string) Str::uuid();
                     $db->table('carrito_venta_detalles')->insert(['id' => $detalleId, 'carrito_venta_id' => $ventaId, 'codigo_item' => 'SRV-'.str_pad((string) $servicio->id, 6, '0', STR_PAD_LEFT), 'nombre_item' => $servicio->nombre, 'tipo_item' => 'Servicio', 'cantidad' => $linea['cantidad'], 'precio_unitario' => $servicio->precio_venta, 'descuento' => 0, 'total' => round((float) $servicio->precio_venta * $linea['cantidad'], 2), 'created_at' => $ahora, 'updated_at' => $ahora]);
                     $tipoOrden = ! empty($linea['cita_id']) ? 'CONSULTA' : $this->tipoEstudio($servicio);
-                    for ($unidad = 1; $unidad <= $linea['cantidad']; $unidad++) {
+                    for ($unidad = 1; ! $esPreventa && $unidad <= $linea['cantidad']; $unidad++) {
                         $db->table('ventas_clinicas_ordenes')->insert(['venta_detalle_id' => $detalleId, 'unidad' => $unidad, 'paciente_id' => $pacienteId, 'tipo' => $tipoOrden, 'cita_id' => $linea['cita_id'] ?? null, 'nombre' => $servicio->nombre, 'created_at' => $ahora, 'updated_at' => $ahora]);
                     }
 
@@ -307,34 +364,45 @@ class VentaProductosRecepcionController extends Controller
                 }
                 $item = $items->get($linea['item_id']);
                 $restante = $linea['cantidad'] * 1000;
-                $existencias = $db->table('existencias_lote as e')->join('lotes_items as l', 'l.id', '=', 'e.lote_id')
-                    ->where('e.almacen_id', $almacen->id)->where('l.item_id', $item->id)->where('e.cantidad', '>', 0)
-                    ->where(fn ($q) => $q->whereNull('l.vencimiento')->orWhereDate('l.vencimiento', '>=', now()->toDateString()))
-                    ->orderByRaw('CASE WHEN l.vencimiento IS NULL THEN 1 ELSE 0 END')->orderBy('l.vencimiento')->orderBy('e.id')->lockForUpdate()->get(['e.id', 'e.lote_id', 'e.cantidad']);
-                foreach ($existencias as $existencia) {
-                    $salida = min($restante, (int) round((float) $existencia->cantidad * 1000));
-                    if ($salida <= 0) {
-                        continue;
+                if (! $esPreventa) {
+                    $existencias = $db->table('existencias_lote as e')->join('lotes_items as l', 'l.id', '=', 'e.lote_id')
+                        ->where('e.almacen_id', $almacen->id)->where('l.item_id', $item->id)->where('e.cantidad', '>', 0)
+                        ->where(fn ($q) => $q->whereNull('l.vencimiento')->orWhereDate('l.vencimiento', '>=', now()->toDateString()))
+                        ->orderByRaw('CASE WHEN l.vencimiento IS NULL THEN 1 ELSE 0 END')->orderBy('l.vencimiento')->orderBy('e.id')->lockForUpdate()->get(['e.id', 'e.lote_id', 'e.cantidad']);
+                    foreach ($existencias as $existencia) {
+                        $salida = min($restante, (int) round((float) $existencia->cantidad * 1000));
+                        if ($salida <= 0) {
+                            continue;
+                        }
+                        $db->table('existencias_lote')->where('id', $existencia->id)->decrement('cantidad', $salida / 1000);
+                        $db->table('ventas_clinicas_salidas')->insert(['venta_id' => $ventaId, 'lote_id' => $existencia->lote_id, 'almacen_id' => $almacen->id, 'cantidad' => $salida / 1000, 'created_at' => $ahora, 'updated_at' => $ahora]);
+                        $restante -= $salida;
+                        if (! $restante) {
+                            break;
+                        }
                     }
-                    $db->table('existencias_lote')->where('id', $existencia->id)->decrement('cantidad', $salida / 1000);
-                    $db->table('ventas_clinicas_salidas')->insert(['venta_id' => $ventaId, 'lote_id' => $existencia->lote_id, 'almacen_id' => $almacen->id, 'cantidad' => $salida / 1000, 'created_at' => $ahora, 'updated_at' => $ahora]);
-                    $restante -= $salida;
-                    if (! $restante) {
-                        break;
+                    if ($restante) {
+                        throw ValidationException::withMessages(['detalles' => 'Stock insuficiente o vencido para '.$item->nombre_comercial.'.']);
                     }
-                }
-                if ($restante) {
-                    throw ValidationException::withMessages(['detalles' => 'Stock insuficiente o vencido para '.$item->nombre_comercial.'.']);
                 }
                 $db->table('carrito_venta_detalles')->insert(['id' => (string) Str::uuid(), 'carrito_venta_id' => $ventaId, 'codigo_item' => 'ITM-'.str_pad((string) $item->id, 6, '0', STR_PAD_LEFT), 'nombre_item' => $item->nombre_comercial, 'tipo_item' => $item->tipo_base === 'INSUMO' ? 'Insumo' : 'Producto', 'cantidad' => $linea['cantidad'], 'precio_unitario' => $item->precio_1, 'descuento' => 0, 'total' => round((float) $item->precio_1 * $linea['cantidad'], 2), 'created_at' => $ahora, 'updated_at' => $ahora]);
             }
-            $db->table('ventas_clinicas_solicitudes')->insert(['solicitud_id' => $datos['solicitud_id'], 'usuario_id' => $usuarioId, 'venta_id' => $ventaId, 'huella' => $huella, 'pagos' => json_encode($datos['pagos'], JSON_THROW_ON_ERROR), 'cambio' => $aCuenta ? 0 : ($pagado - ($subtotal - $descuento)) / 100, 'created_at' => $ahora, 'updated_at' => $ahora]);
+            if ($esPreventa) {
+                $borrador = ['huella' => $huella, 'datos' => json_encode($datos, JSON_THROW_ON_ERROR), 'actualizado_por' => $usuarioId, 'updated_at' => $ahora];
+                if ($registroPreventa) {
+                    $db->table('preventas_clinicas')->where('id', $ventaId)->update([...$borrador, 'ultima_solicitud_id' => $datos['solicitud_id'], 'revision' => $registroPreventa->revision + 1]);
+                } else {
+                    $db->table('preventas_clinicas')->insert([...$borrador, 'id' => $ventaId, 'solicitud_id' => $datos['solicitud_id'], 'creado_por' => $usuarioId, 'created_at' => $ahora]);
+                }
+            } else {
+                $db->table('ventas_clinicas_solicitudes')->insert(['solicitud_id' => $datos['solicitud_id'], 'usuario_id' => $usuarioId, 'venta_id' => $ventaId, 'huella' => $huella, 'pagos' => json_encode($datos['pagos'], JSON_THROW_ON_ERROR), 'cambio' => $aCuenta ? 0 : ($pagado - ($subtotal - $descuento)) / 100, 'created_at' => $ahora, 'updated_at' => $ahora]);
+            }
 
             return $db->table('carritos_venta')->where('id', $ventaId)->first();
         }, 3);
 
         $pendiente = false;
-        if (collect($datos['detalles'])->contains(fn ($linea) => isset($linea['servicio_id']))) {
+        if (! $esPreventa && collect($datos['detalles'])->contains(fn ($linea) => isset($linea['servicio_id']))) {
             try {
                 app(SincronizarOrdenVenta::class)->procesar($db, $venta->id);
             } catch (\Throwable $error) {
