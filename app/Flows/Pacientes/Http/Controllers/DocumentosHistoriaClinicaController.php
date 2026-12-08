@@ -33,12 +33,14 @@ class DocumentosHistoriaClinicaController
                     'titulo' => $datos['titulo'], 'nombre_archivo' => $archivo->getClientOriginalName(),
                     'ruta' => $ruta, 'mime' => $archivo->getMimeType() ?: 'application/pdf', 'updated_at' => now(),
                 ]);
-                if ($anterior->ruta !== $ruta) Storage::disk('local')->delete($anterior->ruta);
+                if ($anterior->ruta !== $ruta) {
+                    Storage::disk('local')->delete($anterior->ruta);
+                }
                 $id = $anterior->id;
             } else {
                 $id = (string) Str::uuid();
                 DB::table('documentos_historia_clinica')->insert([
-                'id' => $id, 'paciente_id' => $paciente, 'emergencia_id' => null,
+                    'id' => $id, 'paciente_id' => $paciente, 'emergencia_id' => null,
                     'referencia_id' => $datos['referencia_id'], 'tipo' => $datos['tipo'], 'titulo' => $datos['titulo'],
                     'nombre_archivo' => $archivo->getClientOriginalName(), 'ruta' => $ruta,
                     'mime' => $archivo->getMimeType() ?: 'application/pdf', 'creado_por' => $request->user()?->id,
@@ -91,6 +93,7 @@ class DocumentosHistoriaClinicaController
             Storage::disk('local')->delete($ruta);
             throw $error;
         }
+
         return response()->json(['data' => DB::table('documentos_historia_clinica')->where('id', $id)->first([
             'id', 'paciente_id', 'emergencia_id', 'tipo', 'titulo', 'nombre_archivo', 'mime', 'periodo_desde', 'periodo_hasta', 'created_at',
         ])], $anterior ? 200 : 201);
@@ -140,7 +143,7 @@ class DocumentosHistoriaClinicaController
         return response()->json(['data' => DB::table('documentos_historia_clinica')
             ->where('paciente_id', $paciente)
             ->latest('created_at')
-            ->get(['id', 'paciente_id', 'emergencia_id', 'tipo', 'titulo', 'nombre_archivo', 'mime', 'periodo_desde', 'periodo_hasta', 'created_at'])]);
+            ->get(['id', 'paciente_id', 'emergencia_id', 'referencia_id', 'tipo', 'titulo', 'nombre_archivo', 'mime', 'periodo_desde', 'periodo_hasta', 'created_at'])]);
     }
 
     public function archivo(string $documento)
