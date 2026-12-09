@@ -42,6 +42,7 @@ use App\Http\Controllers\InsumosEnfermeriaController;
 use App\Http\Controllers\InternacionesCompartidasController;
 use App\Http\Controllers\InventarioCocinaController;
 use App\Http\Controllers\MiActividadController;
+use App\Http\Controllers\MovimientosPacienteController;
 use App\Http\Controllers\PacienteFichaController;
 use App\Http\Controllers\PacientePortalController;
 use App\Http\Controllers\ProfesionalesCompartidosController;
@@ -77,6 +78,7 @@ Route::middleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::c
     Route::post('/v1/inventario/{area}/activos', [ActivosEmergenciasController::class, 'store'])->whereIn('area', ['triaje-ambulatorio', 'internacion', 'uci', 'quirofano']);
     Route::get('/v1/inventario/{area}/activos/{activo}/foto', [ActivosEmergenciasController::class, 'foto'])->whereIn('area', ['triaje-ambulatorio', 'internacion', 'uci', 'quirofano'])->whereNumber('activo');
     Route::get('/v1/enfermeria/insumos/opciones', [InsumosEnfermeriaController::class, 'opciones']);
+    Route::get('/v1/pacientes/{paciente}/movimientos', MovimientosPacienteController::class)->whereUuid('paciente');
     Route::get('/v1/enfermeria/insumos/stock', [InsumosEnfermeriaController::class, 'stock']);
     Route::get('/v1/enfermeria/insumos/solicitudes', [InsumosEnfermeriaController::class, 'index']);
     Route::post('/v1/enfermeria/insumos/solicitudes', [InsumosEnfermeriaController::class, 'store']);

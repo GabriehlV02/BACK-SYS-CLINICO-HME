@@ -6,6 +6,7 @@ use App\Flows\Autenticacion\AccesoCompartido;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 
 class InsumosEnfermeriaController extends Controller
@@ -34,10 +35,14 @@ class InsumosEnfermeriaController extends Controller
 
     public function opciones(): JsonResponse
     {
+        $fechas = $this->acceso->conexion()->table('existencias_lote as e')->join('lotes_items as l', 'l.id', '=', 'e.lote_id')
+            ->whereIn('e.almacen_id', $this->almacenes()->pluck('a.id')->all())->where('e.cantidad', '>', 0)
+            ->selectRaw('l.item_id, COALESCE(MIN(CASE WHEN l.vencimiento >= ? THEN l.vencimiento END), MIN(l.vencimiento)) as fecha_vencimiento', [now()->toDateString()])->groupBy('l.item_id');
+
         return response()->json([
             'almacenes' => $this->almacenes()->orderBy('s.nombre')->orderBy('a.nombre')->get(['a.id', 'a.nombre', 's.nombre as sucursal']),
-            'catalogo' => $this->catalogo()->where('i.estado', 'ACTIVO')->where('p.estado', 'ACTIVO')->orderBy('i.nombre_comercial')
-                ->get(['i.id', 'i.nombre_comercial as nombre', 'i.clave as codigo', 'u.nombre as unidad']),
+            'catalogo' => $this->catalogo()->leftJoinSub($fechas, 'vigencia', 'vigencia.item_id', '=', 'i.id')->where('i.estado', 'ACTIVO')->where('p.estado', 'ACTIVO')->orderBy('i.nombre_comercial')
+                ->get(['i.id', 'i.nombre_comercial as nombre', 'i.clave as codigo', 'u.nombre as unidad', 'vigencia.fecha_vencimiento as fechaVencimiento']),
         ]);
     }
 
@@ -46,21 +51,28 @@ class InsumosEnfermeriaController extends Controller
         $datos = $request->validate(['almacen_id' => ['required', 'integer', 'min:1']]);
         $this->exigirAlmacen((int) $datos['almacen_id']);
         $stock = $this->acceso->conexion()->table('existencias_lote as e')->join('lotes_items as l', 'l.id', '=', 'e.lote_id')
-            ->where('e.almacen_id', $datos['almacen_id'])->selectRaw('l.item_id, SUM(e.cantidad) as cantidad')->groupBy('l.item_id');
+            ->where('e.almacen_id', $datos['almacen_id'])->selectRaw('l.item_id, SUM(e.cantidad) as cantidad,
+                COALESCE(MIN(CASE WHEN e.cantidad > 0 AND l.vencimiento >= ? THEN l.vencimiento END), MIN(CASE WHEN e.cantidad > 0 THEN l.vencimiento END)) as fecha_vencimiento,
+                SUM(CASE WHEN e.cantidad > 0 AND (l.vencimiento IS NULL OR l.vencimiento >= ?) THEN e.cantidad ELSE 0 END) as cantidad_vendible,
+                SUM(CASE WHEN e.cantidad > 0 AND l.vencimiento < ? THEN e.cantidad ELSE 0 END) as cantidad_vencida', [now()->toDateString(), now()->toDateString(), now()->toDateString()])->groupBy('l.item_id');
 
         return response()->json(['data' => $this->catalogo()->joinSub($stock, 'stock', 'stock.item_id', '=', 'i.id')
-            ->orderBy('i.nombre_comercial')->get(['i.id', 'i.nombre_comercial as nombre', 'i.clave as codigo', 'u.nombre as unidad', 'i.estado', 'p.estado as estado_producto', 'stock.cantidad'])]);
+            ->orderBy('i.nombre_comercial')->get(['i.id', 'i.nombre_comercial as nombre', 'i.clave as codigo', 'u.nombre as unidad', 'i.estado', 'p.estado as estado_producto', 'stock.cantidad', 'stock.fecha_vencimiento as fechaVencimiento', 'stock.cantidad_vendible as cantidadVendible', 'stock.cantidad_vencida as cantidadVencida'])]);
     }
 
     private function exigirFarmacia(Request $request): void
     {
         if (! $this->acceso->esAdministrador($request->user()->id)) {
-            $this->acceso->exigir($request->user()->id, 'INVENTARIO_GESTIONAR');
+            $this->acceso->exigir($request->user()->id, 'FARMACIA_GESTIONAR');
         }
     }
 
     public function index(Request $request): JsonResponse
     {
+        $datos = $request->validate([
+            'farmacia' => ['sometimes', 'boolean'], 'estado' => ['nullable', Rule::in(['pendiente', 'dispensada', 'anulada', 'historial'])],
+            'buscar' => ['nullable', 'string', 'max:120'], 'servicio' => ['nullable', 'string', 'max:120'], 'page' => ['sometimes', 'integer', 'min:1'],
+        ]);
         $consulta = $this->acceso->conexion()->table('clinico_solicitudes_insumos as r')->join('almacenes_inventario as a', 'a.id', '=', 'r.almacen_destino_id');
         if ($request->boolean('farmacia')) {
             $this->exigirFarmacia($request);
@@ -68,7 +80,21 @@ class InsumosEnfermeriaController extends Controller
             $consulta->whereIn('r.almacen_destino_id', $this->almacenes()->pluck('a.id')->all());
         }
 
-        $consulta->orderByDesc('r.created_at');
+        $servicios = $request->boolean('farmacia') ? (clone $consulta)->whereNotNull('r.servicio')->distinct()->orderBy('r.servicio')->pluck('r.servicio') : collect();
+        if (! empty($datos['estado'])) {
+            $consulta->whereIn('r.estado', $datos['estado'] === 'historial' ? ['dispensada', 'anulada'] : [$datos['estado']]);
+        }
+        if (! empty($datos['servicio'])) {
+            $consulta->where('r.servicio', $datos['servicio']);
+        }
+        if (trim($datos['buscar'] ?? '') !== '') {
+            $termino = '%'.mb_strtolower(trim($datos['buscar'])).'%';
+            $consulta->where(function (Builder $q) use ($termino): void {
+                $q->whereLike('r.solicitante', $termino)->orWhereLike('r.servicio', $termino)->orWhereLike('a.nombre', $termino)->orWhereLike('r.observacion', $termino)
+                    ->orWhereRaw('LOWER(CAST(r.pacientes AS TEXT)) LIKE ?', [$termino])->orWhereRaw('LOWER(CAST(r.detalles AS TEXT)) LIKE ?', [$termino]);
+            });
+        }
+        $consulta->orderByDesc('r.created_at')->orderBy('r.id');
         $pagina = $request->boolean('farmacia') ? $consulta->paginate(50, ['r.*', 'a.nombre as almacen']) : null;
         $filas = $pagina ? $pagina->getCollection() : $consulta->limit(200)->get(['r.*', 'a.nombre as almacen']);
         $filas->transform(function (object $r): object {
@@ -81,7 +107,9 @@ class InsumosEnfermeriaController extends Controller
         if ($pagina) {
             $pagina->setCollection($filas);
 
-            return response()->json($pagina);
+            return response()->json([...$pagina->toArray(), 'servicios' => $servicios,
+                'almacenes' => $this->almacenes()->orderBy('a.nombre')->get(['a.id', 'a.nombre', 's.nombre as sucursal']),
+            ])->header('Cache-Control', 'no-store');
         }
 
         return response()->json(['data' => $filas]);

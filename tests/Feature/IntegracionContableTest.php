@@ -332,7 +332,7 @@ class IntegracionContableTest extends TestCase
         $this->withToken($token)->getJson('/api/catalogo?almacen_id=1&solo_vendibles=1')->assertOk()->assertJsonPath('data.0.stock', 2.125);
         $this->withToken($token)->getJson('/api/catalogo?almacen_id=2&solo_vendibles=1')->assertOk()->assertJsonPath('data.0.stock', 3.25);
         $db->table('lotes_items')->where('id', 1)->update(['vencimiento' => now()->subDay()->toDateString()]);
-        $this->withToken($token)->getJson('/api/catalogo?almacen_id=1&solo_vendibles=1')->assertOk()->assertJsonPath('data.0.stock', 0)->assertJsonPath('data.0.fechaVencimiento', null);
+        $this->withToken($token)->getJson('/api/catalogo?almacen_id=1&solo_vendibles=1')->assertOk()->assertJsonPath('data.0.stock', 0)->assertJsonPath('data.0.fechaVencimiento', now()->subDay()->toDateString());
         $db->table('lotes_items')->insert(['id' => 2, 'item_id' => 1, 'vencimiento' => now()->toDateString()]);
         $db->table('existencias_lote')->insert(['id' => 3, 'lote_id' => 2, 'almacen_id' => 1, 'cantidad' => 4]);
         $this->withToken($token)->getJson('/api/catalogo?almacen_id=1&solo_vendibles=1')->assertOk()->assertJsonPath('data.0.stock', 4);

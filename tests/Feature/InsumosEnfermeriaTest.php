@@ -9,6 +9,7 @@ use Illuminate\Auth\GenericUser;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Str;
 use Tests\TestCase;
 
 class InsumosEnfermeriaTest extends TestCase
@@ -111,9 +112,53 @@ class InsumosEnfermeriaTest extends TestCase
         $acceso->shouldReceive('conexion')->andReturn(DB::connection('usuarios'));
         $acceso->shouldReceive('almacenesPermitidos')->andReturn($almacenes);
         $acceso->shouldReceive('esAdministrador')->andReturn(false);
-        $acceso->shouldReceive('exigir')->andReturnUsing(function () use ($farmacia): void {
+        $acceso->shouldReceive('exigir')->withArgs(fn (string $id, string $permiso): bool => $permiso === 'FARMACIA_GESTIONAR')->andReturnUsing(function () use ($farmacia): void {
             abort_unless($farmacia, 403);
         });
+    }
+
+    public function test_farmacia_recibe_solicitudes_de_emergencias_y_otras_areas_sin_filtrar_por_ci(): void
+    {
+        $pedido = [...$this->pedido(), 'servicio' => 'EMERGENCIAS', 'pacientes' => ['PACIENTE SIN IDENTIFICAR'], 'observacion' => 'CUBICULO 4. MEDICAMENTO INDICADO'];
+        $this->postJson(self::URL.'/solicitudes', $pedido)->assertCreated();
+        $this->postJson(self::URL.'/solicitudes', [...$this->pedido(), 'id' => '33333333-3333-4333-8333-333333333333', 'servicio' => 'INTERNACION'])->assertCreated();
+        $this->acceso([1], true);
+        $respuesta = $this->getJson(self::URL.'/solicitudes?farmacia=1&estado=pendiente')->assertOk()->assertJsonPath('total', 2)->assertJsonCount(2, 'data');
+        $this->assertContains('EMERGENCIAS', $respuesta->json('servicios'));
+        $this->assertContains('INTERNACION', $respuesta->json('servicios'));
+        $this->getJson(self::URL.'/solicitudes?farmacia=1&servicio=EMERGENCIAS&estado=pendiente')->assertOk()->assertJsonPath('total', 1)->assertJsonPath('data.0.pacientes.0', 'PACIENTE SIN IDENTIFICAR')->assertJsonPath('data.0.detalles.0.nombre', 'Jeringa');
+        $this->getJson(self::URL.'/solicitudes?farmacia=1&buscar=SIN%20IDENTIFICAR')->assertOk()->assertJsonPath('total', 1);
+        $this->getJson(self::URL.'/solicitudes?farmacia=1&buscar=Jeringa')->assertOk()->assertJsonPath('total', 2);
+        $this->assertDatabaseHas('existencias_lote', ['almacen_id' => 1, 'lote_id' => 1, 'cantidad' => 5], 'usuarios');
+    }
+
+    public function test_filtra_estados_antes_de_paginar_para_no_ocultar_solicitudes_pendientes(): void
+    {
+        $this->postJson(self::URL.'/solicitudes', $this->pedido())->assertCreated();
+        $db = DB::connection('usuarios');
+        $db->table('clinico_solicitudes_insumos')->where('id', $this->pedido()['id'])->update(['created_at' => now()->subDays(2)]);
+        $filas = [];
+        for ($indice = 0; $indice < 51; $indice++) {
+            $filas[] = ['id' => (string) Str::uuid(), 'solicitado_por' => $this->pedido()['id'], 'solicitante' => 'ENFERMERIA', 'almacen_destino_id' => 2, 'estado' => 'dispensada', 'detalles' => '[]', 'pacientes' => '[]', 'servicio' => 'INTERNACION', 'created_at' => now(), 'updated_at' => now()];
+        }
+        $db->table('clinico_solicitudes_insumos')->insert($filas);
+        $this->acceso([1], true);
+        $this->getJson(self::URL.'/solicitudes?farmacia=1&estado=pendiente')->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('total', 1)->assertJsonPath('data.0.id', $this->pedido()['id']);
+        $this->getJson(self::URL.'/solicitudes?farmacia=1&estado=historial')->assertOk()->assertJsonCount(50, 'data')->assertJsonPath('total', 51)->assertJsonPath('last_page', 2);
+        $this->getJson(self::URL.'/solicitudes?farmacia=1&estado=historial&page=2')->assertOk()->assertJsonCount(1, 'data');
+        $this->getJson(self::URL.'/solicitudes?farmacia=1&estado=invalido')->assertUnprocessable();
+    }
+
+    public function test_stock_distingue_vencidos_y_devuelve_fecha_del_lote_vigente(): void
+    {
+        $this->acceso([1], true);
+        $this->getJson(self::URL.'/stock?almacen_id=1')->assertOk()->assertJsonPath('data.0.fechaVencimiento', '2099-01-01');
+        $fila = $this->getJson(self::URL.'/stock?almacen_id=1')->json('data.0');
+        $this->assertEquals(5, $fila['cantidadVendible']);
+        $this->assertEquals(100, $fila['cantidadVencida']);
+        $this->getJson(self::URL.'/opciones')->assertOk()->assertJsonPath('catalogo.1.fechaVencimiento', '2099-01-01');
+        DB::connection('usuarios')->table('existencias_lote')->where('lote_id', 1)->where('almacen_id', 1)->update(['cantidad' => 0]);
+        $this->getJson(self::URL.'/stock?almacen_id=1')->assertOk()->assertJsonPath('data.0.fechaVencimiento', '2000-01-01');
     }
 
     private function pedido(float $cantidad = 4): array
