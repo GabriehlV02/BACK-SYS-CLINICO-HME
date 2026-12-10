@@ -46,7 +46,8 @@ class FarmaciaAlmacenController
             ->groupBy('i.id', 'i.nombre_comercial', 'i.marca', 'i.clave', 'i.codigo_barras', 'u.nombre')
             ->orderBy('i.nombre_comercial')->orderBy('i.id')
             ->select(['i.id', 'i.nombre_comercial as nombre', 'i.marca as fabricante', 'i.clave', 'i.codigo_barras', 'u.nombre as unidad'])
-            ->selectRaw('SUM(e.cantidad) as disponible')->get()
+            ->selectRaw('SUM(e.cantidad) as disponible')
+            ->selectRaw('MIN(CASE WHEN e.cantidad > 0 THEN l.vencimiento END) as fecha_vencimiento')->get()
             ->map(fn (object $item): array => [
                 'id' => (int) $item->id,
                 'nombre' => $item->nombre,
@@ -55,6 +56,7 @@ class FarmaciaAlmacenController
                 'unidad' => $item->unidad,
                 'disponible' => (float) $item->disponible,
                 'minimo' => null,
+                'fechaVencimiento' => $item->fecha_vencimiento,
             ]);
 
         return response()->json([
