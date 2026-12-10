@@ -6,6 +6,7 @@ use App\Flows\Atenciones\ProfesionalesCompartidos;
 use App\Flows\Autenticacion\AccesoCompartido;
 use App\Flows\Imagenologia\BuscadorEstudiosOrthanc;
 use App\Flows\Imagenologia\Http\Controllers\OrthancController;
+use App\Services\SincronizarPortalEstudios;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -99,6 +100,7 @@ class EstudiosController
             }
             throw $error;
         }
+        app(SincronizarPortalEstudios::class)->estudio($estudio);
 
         return response()->json(['data' => $this->adjuntarContenido(DB::table('estudios')->find($estudio))]);
     }
@@ -143,6 +145,7 @@ class EstudiosController
             Storage::disk('local')->delete($ruta);
             throw $error;
         }
+        app(SincronizarPortalEstudios::class)->estudio($estudio);
 
         return response()->json(['data' => $this->adjuntarContenido(DB::table('estudios')->find($estudio))]);
     }
@@ -185,6 +188,7 @@ class EstudiosController
             }
             DB::table($tabla)->insert($detalle);
         });
+        app(SincronizarPortalEstudios::class)->estudio($id);
 
         return response()->json(['data' => $this->adjuntarContenido(DB::table('estudios')->find($id))], 201);
     }
@@ -212,6 +216,7 @@ class EstudiosController
                 DB::table($this->tabla($actual->tipo))->where('estudio_id', $estudio)->update(array_filter(['contenido' => array_key_exists('contenido', $data) ? json_encode($data['contenido']) : null, 'archivos' => array_key_exists('archivos', $data) ? json_encode($data['archivos']) : null, 'observaciones_tecnicas' => $data['observaciones_tecnicas'] ?? null, 'updated_at' => $ahora], fn ($valor, $clave) => $clave === 'updated_at' || $valor !== null, ARRAY_FILTER_USE_BOTH));
             }
         });
+        app(SincronizarPortalEstudios::class)->estudio($estudio);
 
         return response()->json(['data' => $this->adjuntarContenido(DB::table('estudios')->find($estudio))]);
     }

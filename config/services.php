@@ -12,6 +12,11 @@ return [
         'token' => env('CLINICO_INTEGRACION_TOKEN'),
     ],
 
+    'estudios' => [
+        'url' => env('ESTUDIOS_API_URL'),
+        'key' => env('ESTUDIOS_INTEGRATION_KEY'),
+    ],
+
     /*
     |--------------------------------------------------------------------------
     | Third Party Services

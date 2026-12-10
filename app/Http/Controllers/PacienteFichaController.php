@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Flows\Pacientes\Models\Paciente;
 use App\Http\Requests\ActualizarPacienteRequest;
+use App\Services\SincronizarPortalEstudios;
 use Illuminate\Http\JsonResponse;
 
 class PacienteFichaController extends Controller
@@ -16,6 +17,7 @@ class PacienteFichaController extends Controller
     public function update(ActualizarPacienteRequest $request, Paciente $paciente): JsonResponse
     {
         $paciente->update($request->validated());
+        app(SincronizarPortalEstudios::class)->paciente($paciente->id);
 
         return response()->json(['data' => $paciente->fresh()]);
     }
