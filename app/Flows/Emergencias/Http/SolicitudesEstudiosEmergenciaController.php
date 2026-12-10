@@ -60,6 +60,6 @@ class SolicitudesEstudiosEmergenciaController extends Controller
             DB::table('solicitudes_estudios_emergencia')->where('id', $fila->id)->update(['estado' => 'recibida', 'recibida_por' => $request->user()->id, 'recibida_en' => now(), 'updated_at' => now()]);
         }, 3);
 
-        return response()->json(['message' => 'Solicitud recibida por el área. No se generó ningún cargo.']);
+        return response()->json(['message' => 'Solicitud recibida por el área. No se agregó ningún cargo adicional.']);
     }
 }

@@ -61,8 +61,52 @@ class AsignacionEstudiosTest extends TestCase
         $this->actingAs(new GenericUser(['id' => $usuario, 'nombres' => 'Ana', 'apellidos' => 'Medica']));
     }
 
+    public function test_recordatorio_llega_solo_al_medico_asignado_y_desaparece_cuando_se_informa(): void
+    {
+        $this->freezeTime();
+        [$estudio, $medico, $otro] = $this->preparar();
+        $this->cargar($estudio, $medico)->assertOk();
+        $this->getJson('/api/v1/estudios/pendientes-informe')->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.medico_informante_id', $medico);
+        $this->getJson('/api/v1/estudios/pendientes-informe?buscar=Radiografia')->assertOk()->assertJsonCount(1, 'data');
+        $this->getJson('/api/v1/estudios/pendientes-informe?buscar=INEXISTENTE')->assertOk()->assertJsonCount(0, 'data');
+        $url = "/api/v1/estudios/$estudio/recordatorio";
+        $this->postJson($url)->assertOk();
+        $this->postJson($url)->assertStatus(429);
+        $this->assertDatabaseCount('recordatorios_informes', 1);
+        $this->assertDatabaseHas('recordatorios_informes', ['estudio_id' => $estudio, 'medico_id' => $medico, 'envios' => 1]);
+        $this->travel(16)->minutes();
+        $this->postJson($url)->assertOk();
+        $this->assertDatabaseHas('recordatorios_informes', ['estudio_id' => $estudio, 'envios' => 2]);
+        $this->iniciarMedico($otro);
+        $this->getJson('/api/v1/estudios/recordatorios')->assertOk()->assertJsonCount(0, 'data');
+        $this->iniciarMedico($medico);
+        $this->getJson('/api/v1/estudios/recordatorios')->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $estudio);
+        DB::table('estudios')->where('id', $estudio)->update(['estado' => 'INFORMADO', 'informe' => 'Informe QA']);
+        $this->getJson('/api/v1/estudios/recordatorios')->assertOk()->assertJsonCount(0, 'data');
+        $this->getJson('/api/v1/estudios/pendientes-informe')->assertOk()->assertJsonCount(0, 'data');
+        $this->postJson($url)->assertUnprocessable();
+    }
+
+    public function test_no_permite_recordatorios_sin_permiso_ni_sin_estudio_cargado(): void
+    {
+        [$estudio, $medico] = $this->preparar();
+        $url = "/api/v1/estudios/$estudio/recordatorio";
+        $this->postJson($url)->assertUnprocessable();
+        $this->cargar($estudio, $medico)->assertOk();
+        $this->mock(AccesoCompartido::class, function ($mock): void {
+            $mock->shouldReceive('esAdministrador')->andReturnFalse();
+            $mock->shouldReceive('exigir')->andThrow(new HttpException(403));
+        });
+        $this->getJson('/api/v1/estudios/pendientes-informe')->assertForbidden();
+        $this->postJson($url)->assertForbidden();
+        $this->assertDatabaseCount('recordatorios_informes', 0);
+    }
+
     public function test_requiere_sesion_para_cargar_y_consultar_asignaciones(): void
     {
+        $this->getJson('/api/v1/estudios/pendientes-informe')->assertUnauthorized();
+        $this->getJson('/api/v1/estudios/recordatorios')->assertUnauthorized();
+        $this->postJson('/api/v1/estudios/'.Str::uuid().'/recordatorio')->assertUnauthorized();
         $this->getJson('/api/v1/estudios/biblioteca')->assertUnauthorized();
         $this->getJson('/api/v1/estudios/interpretaciones')->assertUnauthorized();
         $this->postJson('/api/v1/estudios/'.Str::uuid().'/archivo', [])->assertUnauthorized();
@@ -91,6 +135,17 @@ class AsignacionEstudiosTest extends TestCase
         $respuesta = $this->cargar($estudio, $medico)->assertOk()->assertJsonPath('data.estado', 'REALIZADO')->assertJsonPath('data.medico_informante_id', $medico);
         $this->assertDatabaseHas('estudios', ['id' => $estudio, 'medico_informante_nombre' => 'Ana Medica', 'asignado_por' => $autor]);
         Storage::disk('local')->assertExists($respuesta->json('data.archivos.0.ruta'));
+    }
+
+    public function test_permite_asignar_y_abrir_un_zip_que_supera_el_limite_anterior(): void
+    {
+        [$estudio, $medico] = $this->preparar();
+        $url = "/api/v1/estudios/{$estudio}/archivo";
+        $archivo = UploadedFile::fake()->create('tomografia.zip', 70 * 1024, 'application/zip');
+        $this->postJson($url, ['archivo' => $archivo, 'medico_informante_id' => $medico])
+            ->assertOk()->assertJsonPath('data.archivos.0.nombre', 'tomografia.zip');
+        $this->iniciarMedico($medico);
+        $this->getJson($url)->assertOk()->assertHeader('Content-Disposition', 'inline; filename=tomografia.zip');
     }
 
     public function test_exige_archivo_y_medico_con_cuenta_activa(): void

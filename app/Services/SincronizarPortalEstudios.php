@@ -29,7 +29,7 @@ class SincronizarPortalEstudios
     public function estudio(string $estudioId): void
     {
         $estudio = DB::table('estudios')->where('id', $estudioId)->first();
-        if (! $estudio) {
+        if (! $estudio || ! $estudio->paciente_id) {
             return;
         }
 
@@ -72,6 +72,7 @@ class SincronizarPortalEstudios
         $key = (string) config('services.estudios.key');
         if ($url === '' || $key === '') {
             Log::warning('Sincronizacion con portal de estudios omitida: integracion no configurada.');
+
             return;
         }
 
@@ -86,6 +87,7 @@ class SincronizarPortalEstudios
                 'ruta' => $ruta,
                 'mensaje' => $error->getMessage(),
             ]);
+
             return;
         }
 

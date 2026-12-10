@@ -30,6 +30,9 @@ class AutorizarEmergencias
                 $permisos = [...$permisos, 'INTERNACION_VER', 'FARMACIA_GESTIONAR'];
             }
         }
+        if ($ambito === 'recepcion-internacion') {
+            $permisos = ['RECEPCION_CITAS_GESTIONAR', 'RECEPCION_CAJA_VER'];
+        }
         foreach ($permisos as $permiso) {
             try {
                 $this->acceso->exigir($request->user()->id, $permiso);
@@ -44,6 +47,8 @@ class AutorizarEmergencias
 
             return $next($request);
         }
-        abort(403, 'No tienes permiso para gestionar la atención de Emergencias.');
+        abort(403, $ambito === 'emergencias'
+            ? 'No tienes permiso para gestionar la atención de Emergencias.'
+            : 'No tienes permiso para gestionar la internación.');
     }
 }

@@ -57,16 +57,27 @@ class SolicitudesEmergenciasTest extends TestCase
         $this->postJson($url, [...$aplicacion, 'revision' => 2, 'registroId' => '55555555-5555-4555-8555-555555555555'])->assertUnprocessable();
     }
 
-    public function test_estudios_llegan_a_su_area_como_solicitudes_sin_cargos_y_admiten_paciente_sin_identificar(): void
+    public function test_imagenologia_crea_estudio_y_cargo_directos_sin_duplicar_y_laboratorio_sigue_sin_cargo(): void
     {
         $id = $this->cuenta();
+        $this->mock(CatalogoCompartido::class)->shouldReceive('obtener')->once()->andReturn([
+            ['id' => 'servicio-1', 'tipo' => 'servicio', 'nombre' => 'RADIOGRAFIA QA', 'precio' => 150, 'codigo' => 'SRV-000001'],
+        ]);
         $laboratorio = ['id' => '22222222-2222-4222-8222-222222222222', 'tipo' => 'laboratorio', 'titulo' => 'Laboratorio QA', 'estudios' => [['id' => 'lab-qa', 'nombre' => 'Estudio QA']]];
-        $imagen = ['id' => '33333333-3333-4333-8333-333333333333', 'tipo' => 'imagenologia', 'titulo' => 'Imagen QA', 'estudios' => [['id' => 'imagen-qa', 'tipo' => 'Radiografia QA', 'contraste' => 'sin contraste', 'regiones' => ['Region QA']]]];
+        $imagen = ['id' => '33333333-3333-4333-8333-333333333333', 'tipo' => 'imagenologia', 'titulo' => 'Imagen QA', 'estudios' => [['id' => 'imagen-qa', 'itemId' => 'servicio-1', 'tipo' => 'Radiografia QA', 'contraste' => 'sin contraste', 'regiones' => ['Region QA']]]];
         $url = "/api/emergencias/$id/orden";
         $this->postJson($url, $laboratorio)->assertOk()->assertJsonPath('ordenes.0.estadoSolicitud', 'pendiente');
         $this->postJson($url, $laboratorio)->assertOk()->assertJsonCount(1, 'ordenes');
         $this->postJson($url, [...$laboratorio, 'titulo' => 'Cambio QA'])->assertConflict();
-        $this->postJson($url, $imagen)->assertOk()->assertJsonCount(2, 'ordenes')->assertJsonCount(0, 'consumos');
+        $this->postJson($url, $imagen)->assertOk()->assertJsonCount(2, 'ordenes')->assertJsonCount(1, 'consumos')->assertJsonPath('consumos.0.precio', 150)->assertJsonPath('consumos.0.cantidad', 1);
+        $this->postJson($url, $imagen)->assertOk()->assertJsonCount(1, 'consumos');
+        $this->getJson('/api/v1/estudios/agenda')->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.nombres', 'PACIENTE SIN IDENTIFICAR')->assertJsonPath('data.0.nombre', 'RADIOGRAFIA QA');
+        $this->getJson('/api/v1/estudios/agenda')->assertJsonPath('data.0.origen', 'Emergencias');
+        app(AccesoCompartido::class)->shouldReceive('esAdministrador')->andReturnTrue();
+        DB::table('estudios')->update(['estado' => 'REALIZADO']);
+        $this->getJson('/api/v1/estudios/interpretaciones')->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.origen', 'Emergencias');
+        DB::table('estudios')->update(['estado' => 'INFORMADO', 'informe' => 'Informe QA']);
+        $this->getJson('/api/v1/estudios/interpretaciones/realizadas')->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.origen', 'Emergencias');
         $this->getJson('/api/emergencias/solicitudes-estudios?area=laboratorio')->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.paciente', 'Paciente sin identificar')->assertJsonPath('data.0.estudios.0.nombre', 'Estudio QA');
         $this->getJson('/api/emergencias/solicitudes-estudios?area=imagenologia')->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.estudios.0.regiones.0', 'Region QA');
         $recibir = '/api/emergencias/solicitudes-estudios/'.$laboratorio['id'].'/recibir';
@@ -75,8 +86,10 @@ class SolicitudesEmergenciasTest extends TestCase
         $this->getJson('/api/emergencias/solicitudes-estudios?area=laboratorio')->assertOk()->assertJsonCount(0, 'data');
         $this->getJson('/api/emergencias/solicitudes-estudios?area=laboratorio&estado=todas')->assertOk()->assertJsonPath('data.0.estado', 'recibida');
         $this->getJson('/api/emergencias')->assertOk()->assertJsonPath('cuentas.0.ordenes.0.estadoSolicitud', 'recibida')->assertJsonPath('cuentas.0.ordenes.0.estado', 'pendiente');
-        $this->assertDatabaseCount('cargos_atencion_emergencia', 0);
-        $this->assertDatabaseCount('estudios', 0);
+        $this->assertDatabaseCount('cargos_atencion_emergencia', 1);
+        $this->assertDatabaseCount('estudios', 1);
+        $this->postJson('/api/emergencias/solicitudes-estudios/'.$imagen['id'].'/recibir')->assertOk();
+        $this->assertDatabaseCount('cargos_atencion_emergencia', 1);
     }
 
     public function test_medico_define_y_actualiza_el_total_con_revision_y_sin_cargos(): void
@@ -91,6 +104,44 @@ class SolicitudesEmergenciasTest extends TestCase
         $this->postJson($url, $actualizada)->assertOk()->assertJsonCount(1, 'ordenes')->assertJsonCount(1, 'ordenes.0.historial');
         $this->postJson($url, [...$actualizada, 'totalAdministraciones' => 3])->assertConflict();
         $this->assertDatabaseCount('cargos_atencion_emergencia', 0);
+    }
+
+    public function test_imagenologia_valida_catalogo_y_revierte_toda_la_orden_si_un_estudio_no_es_valido(): void
+    {
+        $id = $this->cuenta();
+        $this->mock(CatalogoCompartido::class)->shouldReceive('obtener')->andReturn([
+            ['id' => 'servicio-1', 'tipo' => 'servicio', 'nombre' => 'RADIOGRAFIA QA', 'precio' => 150],
+            ['id' => 'item-1', 'tipo' => 'insumo', 'nombre' => 'GUANTES QA', 'precio' => 5],
+        ]);
+        $url = "/api/emergencias/$id/orden";
+        $base = ['id' => '22222222-2222-4222-8222-222222222222', 'tipo' => 'imagenologia', 'titulo' => 'Estudios QA'];
+        $this->postJson($url, $base)->assertUnprocessable();
+        $this->postJson($url, [...$base, 'estudios' => [['itemId' => 'servicio-1'], ['itemId' => 'item-1']]])->assertUnprocessable();
+        $this->assertDatabaseCount('estudios', 0);
+        $this->assertDatabaseCount('cargos_atencion_emergencia', 0);
+        $this->assertDatabaseCount('solicitudes_estudios_emergencia', 0);
+        $this->getJson('/api/emergencias')->assertJsonCount(0, 'cuentas.0.ordenes')->assertJsonCount(0, 'cuentas.0.consumos');
+        $this->postJson($url, [...$base, 'estudios' => [['itemId' => 'servicio-1', 'precio' => 1]]])->assertUnprocessable();
+    }
+
+    public function test_varios_estudios_suman_sus_precios_y_no_pueden_aplicarse_de_nuevo_desde_enfermeria(): void
+    {
+        $id = $this->cuenta();
+        $this->mock(CatalogoCompartido::class)->shouldReceive('obtener')->once()->andReturn([
+            ['id' => 'servicio-1', 'tipo' => 'servicio', 'nombre' => 'TOMOGRAFIA QA', 'precio' => 350],
+            ['id' => 'servicio-2', 'tipo' => 'servicio', 'nombre' => 'ECOGRAFIA QA', 'precio' => 120],
+        ]);
+        $ordenId = '22222222-2222-4222-8222-222222222222';
+        $this->postJson("/api/emergencias/$id/orden", ['id' => $ordenId, 'tipo' => 'imagenologia', 'titulo' => 'Estudios QA',
+            'estudios' => [['itemId' => 'servicio-1'], ['itemId' => 'servicio-2']]])->assertOk()->assertJsonCount(2, 'consumos')->assertJsonPath('resumenCobro.subtotal', 470);
+        $this->assertDatabaseCount('estudios', 2);
+        $this->assertDatabaseCount('estudios_tomografia', 1);
+        $this->assertDatabaseCount('estudios_ecografia', 1);
+        $this->assertDatabaseCount('cargos_atencion_emergencia', 2);
+        $this->getJson('/api/v1/estudios/agenda')->assertOk()->assertJsonCount(2, 'data');
+        $this->postJson("/api/emergencias/$id/aplicar-orden", ['ordenId' => $ordenId, 'revision' => 1,
+            'registroId' => '33333333-3333-4333-8333-333333333333', 'cantidad' => 1])->assertUnprocessable();
+        $this->assertDatabaseCount('cargos_atencion_emergencia', 2);
     }
 
     public function test_enfermeria_no_aplica_solicitudes_de_laboratorio_como_consumos(): void

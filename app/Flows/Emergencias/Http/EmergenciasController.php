@@ -239,7 +239,7 @@ class EmergenciasController
         });
     }
 
-    public function orden(Request $request, string $emergencia): JsonResponse
+    public function orden(Request $request, string $emergencia, CatalogoCompartido $catalogo): JsonResponse
     {
         $datos = $request->validate([
             'id' => ['nullable', 'uuid'],
@@ -252,7 +252,8 @@ class EmergenciasController
             'frecuencia' => ['nullable', 'string', 'max:200'], 'duracion' => ['nullable', 'string', 'max:200'],
             'itemId' => ['nullable', 'string', 'max:100'], 'porHora' => ['nullable', 'boolean'],
             'estudios' => ['sometimes', 'array', 'max:30'],
-            'estudios.*' => ['array:id,nombre,tipo,contraste,regiones'],
+            'estudios.*' => ['array:id,itemId,nombre,tipo,contraste,regiones'],
+            'estudios.*.itemId' => ['sometimes', 'string', 'max:100'],
             'estudios.*.id' => ['sometimes', 'string', 'max:100'],
             'estudios.*.nombre' => ['sometimes', 'string', 'max:200'],
             'estudios.*.tipo' => ['sometimes', 'string', 'max:100'],
@@ -269,7 +270,7 @@ class EmergenciasController
         abort_if($datos['tipo'] === 'internacion' && ! $esMedico, 403, 'Solo un médico puede emitir una orden de hospitalización o internación.');
         abort_if($this->buscar($emergencia)->finalizada_en, 422, 'La atención ya fue finalizada; no se pueden registrar órdenes.');
 
-        return $this->actualizar($emergencia, function (array $ingreso) use ($datos, $usuario, $esMedico, $emergencia): array {
+        return $this->actualizar($emergencia, function (array $ingreso) use ($datos, $usuario, $esMedico, $emergencia, $catalogo): array {
             $ordenes = $ingreso['ordenes'] ?? [];
             $id = $datos['id'] ?? (string) Str::uuid();
             $contenido = $datos;
@@ -295,12 +296,42 @@ class EmergenciasController
             $ordenes[] = [...$datos, 'id' => $id, 'huellaSolicitud' => $huella, 'revision' => 1, 'fecha' => now()->toIso8601String(), 'usuario' => trim(($usuario->nombres ?? '').' '.($usuario->apellidos ?? '')) ?: 'Profesional de turno', 'autorId' => $usuario->id, 'autorTipo' => $esMedico ? 'medico' : 'otro', 'estado' => 'pendiente', 'aplicaciones' => [], 'historial' => []];
             if (in_array($datos['tipo'], ['laboratorio', 'imagenologia'], true)) {
                 $indice = array_key_last($ordenes);
+                if ($datos['tipo'] === 'imagenologia') {
+                    $seleccionados = $datos['estudios'] ?? [];
+                    abort_unless(count($seleccionados), 422, 'Selecciona al menos un estudio del catálogo de Imagenología.');
+                    $items = collect($catalogo->obtener())->keyBy('id');
+                    $cuenta = $this->buscar($emergencia);
+                    foreach ($seleccionados as &$seleccionado) {
+                        $item = $items->get($seleccionado['itemId'] ?? '');
+                        $texto = $item ? Str::lower(Str::ascii(($item['tipoServicio'] ?? '').' '.($item['categoria'] ?? '').' '.$item['nombre'])) : '';
+                        abort_unless($item && $item['tipo'] === 'servicio' && preg_match('/imagenolog|radiograf|rayos.?x|tomograf|ecograf|ecocardiog/', $texto), 422, 'Selecciona un servicio activo de Imagenología con precio registrado.');
+                        abort_unless(is_numeric($item['precio']) && $item['precio'] >= 0, 422, 'El estudio no tiene un precio válido.');
+                        $tipo = match (true) {
+                            str_contains($texto, 'tomograf') => 'TOMOGRAFIA',
+                            str_contains($texto, 'ecocardiog') => 'ECOCARDIOGRAMA',
+                            str_contains($texto, 'ecograf') => 'ECOGRAFIA',
+                            default => 'RADIOGRAFIA',
+                        };
+                        $estudioId = (string) Str::uuid();
+                        DB::table('estudios')->insert(['id' => $estudioId, 'paciente_id' => $cuenta->paciente_id, 'atencion_id' => $cuenta->atencion_id,
+                            'codigo' => 'EST-'.strtoupper(Str::random(20)), 'tipo' => $tipo, 'nombre' => mb_substr($item['nombre'], 0, 180),
+                            'estado' => 'SOLICITADO', 'estado_detalle' => 'Cuenta de Emergencias', 'indicaciones' => $datos['indicaciones'] ?? '',
+                            'solicitado_por' => mb_substr($ordenes[$indice]['usuario'], 0, 120), 'solicitado_en' => now(), 'created_at' => now(), 'updated_at' => now()]);
+                        DB::table('estudios_'.strtolower($tipo))->insert(['id' => (string) Str::uuid(), 'estudio_id' => $estudioId,
+                            'contenido' => json_encode($seleccionado, JSON_THROW_ON_ERROR), 'created_at' => now(), 'updated_at' => now()]);
+                        $seleccionado = [...$seleccionado, 'nombre' => $item['nombre'], 'estudioId' => $estudioId, 'precio' => (float) $item['precio']];
+                        $ingreso['consumos'][] = [...$item, 'itemId' => $item['id'], 'registroId' => $estudioId, 'ordenId' => $id, 'estudioId' => $estudioId,
+                            'cantidad' => 1, 'porHora' => false, 'inicio' => now()->toIso8601String(), 'fin' => null];
+                    }
+                    unset($seleccionado);
+                    $ordenes[$indice]['estudios'] = $seleccionados;
+                }
                 $ordenes[$indice]['areaDestino'] = $datos['tipo'];
                 $ordenes[$indice]['estadoSolicitud'] = 'pendiente';
                 DB::table('solicitudes_estudios_emergencia')->insert([
                     'id' => $id, 'orden_id' => $id, 'emergencia_id' => $emergencia, 'area' => $datos['tipo'], 'estado' => 'pendiente',
                     'titulo' => $datos['titulo'], 'indicaciones' => $datos['indicaciones'] ?? '',
-                    'estudios' => json_encode($datos['estudios'] ?? [['nombre' => $datos['titulo']]], JSON_THROW_ON_ERROR),
+                    'estudios' => json_encode($ordenes[$indice]['estudios'] ?? [['nombre' => $datos['titulo']]], JSON_THROW_ON_ERROR),
                     'solicitante_id' => $usuario->id, 'solicitante' => mb_substr($ordenes[$indice]['usuario'], 0, 200), 'created_at' => now(), 'updated_at' => now(),
                 ]);
             }
@@ -970,6 +1001,7 @@ class EmergenciasController
                 'paciente_id' => $pacienteId, 'updated_at' => now(),
             ]);
             if ($pacienteId) {
+                DB::table('estudios')->where('atencion_id', $cuenta->atencion_id)->whereNull('paciente_id')->update(['paciente_id' => $pacienteId, 'updated_at' => now()]);
                 DB::table('documentos_historia_clinica')->where('emergencia_id', $emergencia)->whereNull('paciente_id')->update(['paciente_id' => $pacienteId, 'updated_at' => now()]);
             }
 

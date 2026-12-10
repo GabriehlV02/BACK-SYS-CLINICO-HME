@@ -73,6 +73,63 @@ class InternacionesCompartidasController extends Controller
         }
     }
 
+    public function storeRecepcion(Request $request): JsonResponse
+    {
+        $datos = $request->validate([
+            'pacienteId' => ['required', 'uuid', 'exists:pacientes,id'],
+            'profesionalId' => ['required', 'uuid', Rule::exists('usuarios.profesionales', 'id')->where('activo', true)],
+            'motivo' => ['required', 'string', 'max:2000'],
+            'fechaIngreso' => ['required', 'date_format:Y-m-d'],
+            'horaIngreso' => ['required', 'date_format:H:i'],
+            'origen' => ['required', Rule::in(['Emergencia', 'Consulta externa', 'Referencia'])],
+            'servicio' => ['required', Rule::in(['Medicina interna', 'Terapia intensiva', 'Cirugía', 'Pediatría', 'Ginecología y obstetricia'])],
+            'observaciones' => ['nullable', 'string', 'max:4000'],
+            'datosPaciente' => ['required', 'array:nombre,ci,nacimiento,sexo,estadoCivil,ocupacion,direccion,telefono,responsableNombre,responsableCi,responsableNacimiento,responsableDireccion,responsableTelefono'],
+            'datosPaciente.*' => ['nullable', 'string', 'max:500'],
+            'datosPaciente.direccion' => ['required', 'string', 'max:500'],
+            'datosPaciente.telefono' => ['required', 'string', 'max:500'],
+        ]);
+
+        $profesional = DB::connection('usuarios')->table('profesionales')
+            ->where('id', $datos['profesionalId'])->where('activo', true)
+            ->first(['nombres', 'apellidos']) ?? abort(422, 'Selecciona un médico activo.');
+
+        try {
+            return DB::transaction(function () use ($request, $datos, $profesional): JsonResponse {
+                $paciente = DB::table('pacientes')->where('id', $datos['pacienteId'])->lockForUpdate()->first() ?? abort(404);
+                $ci = Str::upper(preg_replace('/[\s-]+/', '', $paciente->ci ?? '') ?? '');
+                abort_if($ci === '', 422, 'El paciente debe tener un documento registrado.');
+                $nombre = trim(implode(' ', [$paciente->nombres, $paciente->apellido_paterno, $paciente->apellido_materno]));
+                $id = (string) Str::uuid();
+                $registro = [
+                    ...$datos,
+                    'paciente' => $nombre,
+                    'ci' => $ci,
+                    'medico' => trim($profesional->nombres.' '.$profesional->apellidos),
+                    'fecha' => now()->format('d/m/Y'),
+                    'estado' => 'preinternacion',
+                    'datosPaciente' => [...$datos['datosPaciente'], 'nombre' => $nombre, 'ci' => $ci],
+                ];
+                DB::table('internaciones_compartidas')->insert([
+                    'id' => $id,
+                    'paciente_id' => $paciente->id,
+                    'ci_activo' => $ci,
+                    'datos' => json_encode($registro, JSON_THROW_ON_ERROR),
+                    'creado_por' => $request->user()->id,
+                    'created_at' => now(),
+                    'updated_at' => now(),
+                ]);
+
+                return response()->json(['data' => $this->presentar(DB::table('internaciones_compartidas')->where('id', $id)->first())], 201);
+            });
+        } catch (QueryException $error) {
+            if ($error->getCode() === '23505' || str_contains($error->getMessage(), 'UNIQUE constraint failed')) {
+                abort(409, 'El paciente ya tiene una internación activa o pendiente.');
+            }
+            throw $error;
+        }
+    }
+
     public function update(Request $request, string $internacion): JsonResponse
     {
         $datos = $request->validate([

@@ -35,6 +35,7 @@ use App\Http\Controllers\CitasController;
 use App\Http\Controllers\ConfiguracionSignosVitalesController;
 use App\Http\Controllers\DevolucionesFarmaciaController;
 use App\Http\Controllers\DiagnosticosController;
+use App\Http\Controllers\EstudiosPacientePortalController;
 use App\Http\Controllers\HistorialAtencionPortalController;
 use App\Http\Controllers\HorariosConsultaController;
 use App\Http\Controllers\InstrumentalQuirurgicoController;
@@ -58,6 +59,8 @@ use App\Http\Middleware\VerificarSesionCompartida;
 use Illuminate\Support\Facades\Route;
 
 Route::get('/integraciones/portal/pacientes/por-ci', PacientePortalController::class)->middleware('throttle:60,1');
+Route::get('/integraciones/portal/pacientes/{paciente}/estudios', [EstudiosPacientePortalController::class, 'index'])->whereUuid('paciente')->middleware('throttle:60,1');
+Route::get('/integraciones/portal/pacientes/{paciente}/estudios/{estudio}/{recurso}', [EstudiosPacientePortalController::class, 'archivo'])->whereUuid('paciente')->whereUuid('estudio')->whereIn('recurso', ['archivo', 'informe'])->middleware('throttle:60,1');
 Route::get('/integraciones/portal/pacientes/{paciente}/signos-vitales', [ValoracionesSignosVitalesController::class, 'perfilPaciente'])->whereUuid('paciente')->middleware('throttle:60,1');
 Route::get('/integraciones/portal/pacientes/{paciente}/historial-mediciones', [ValoracionesSignosVitalesController::class, 'historialPerfilPaciente'])->whereUuid('paciente')->middleware('throttle:60,1');
 Route::get('/integraciones/portal/pacientes/{paciente}/historial-atenciones', HistorialAtencionPortalController::class)->whereUuid('paciente')->middleware('throttle:60,1');
@@ -186,6 +189,9 @@ Route::middleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::c
         Route::post('/{emergencia}/traslado-internacion', [InternacionesCompartidasController::class, 'store'])->whereUuid('emergencia');
     });
 
+    Route::post('/v1/recepcion/preinternaciones', [InternacionesCompartidasController::class, 'storeRecepcion'])
+        ->middleware(AutorizarEmergencias::class.':recepcion-internacion');
+
     Route::middleware(AutorizarEmergencias::class.':internacion')->group(function (): void {
         Route::get('/internaciones-compartidas', [InternacionesCompartidasController::class, 'index']);
         Route::patch('/internaciones-compartidas/{internacion}', [InternacionesCompartidasController::class, 'update'])->whereUuid('internacion');
@@ -223,6 +229,9 @@ Route::middleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::c
         Route::post('/pacientes', RegistrarPacienteController::class);
         Route::get('/pacientes', ListarPacientesController::class);
         Route::get('/estudios/agenda', [EstudiosController::class, 'agenda']);
+        Route::get('/estudios/pendientes-informe', [EstudiosController::class, 'pendientesInforme']);
+        Route::get('/estudios/recordatorios', [EstudiosController::class, 'recordatorios']);
+        Route::post('/estudios/{estudio}/recordatorio', [EstudiosController::class, 'notificarInforme'])->whereUuid('estudio');
         Route::get('/estudios/biblioteca', [EstudiosController::class, 'biblioteca']);
         Route::get('/estudios/interpretaciones', [EstudiosController::class, 'interpretaciones']);
         Route::get('/estudios/interpretaciones/realizadas', [EstudiosController::class, 'interpretacionesRealizadas']);

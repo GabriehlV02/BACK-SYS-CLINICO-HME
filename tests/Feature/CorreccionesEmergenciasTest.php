@@ -76,6 +76,52 @@ class CorreccionesEmergenciasTest extends TestCase
         $this->assertDatabaseCount('emergencias', 1);
     }
 
+    public function test_recepcion_persiste_preinternacion_y_enfermeria_puede_confirmarla(): void
+    {
+        $this->aislarUsuarios();
+        Schema::connection('usuarios')->create('profesionales', function (Blueprint $table): void {
+            $table->uuid('id')->primary();
+            $table->string('nombres');
+            $table->string('apellidos');
+            $table->boolean('activo');
+        });
+        $profesional = (string) Str::uuid();
+        DB::connection('usuarios')->table('profesionales')->insert([
+            'id' => $profesional, 'nombres' => 'MEDICO', 'apellidos' => 'QA', 'activo' => true,
+        ]);
+        $paciente = (string) Str::uuid();
+        DB::table('pacientes')->insert([
+            'id' => $paciente, 'nombres' => 'PACIENTE', 'apellido_paterno' => 'QA',
+            'apellido_materno' => '', 'ci' => 'QA-123', 'fecha_nacimiento' => '1990-01-01', 'genero' => 'femenino',
+        ]);
+        $url = '/api/v1/recepcion/preinternaciones';
+        $datos = [
+            'pacienteId' => $paciente, 'profesionalId' => $profesional,
+            'motivo' => 'Ingreso QA', 'fechaIngreso' => '2026-12-10', 'horaIngreso' => '11:00',
+            'origen' => 'Consulta externa', 'servicio' => 'Medicina interna',
+            'datosPaciente' => ['direccion' => 'DIRECCION QA', 'telefono' => '70000000', 'responsableNombre' => 'RESPONSABLE QA'],
+        ];
+
+        $this->postJson($url, $datos)->assertForbidden();
+        $this->permisos = ['RECEPCION_CAJA_VER'];
+        $id = $this->postJson($url, $datos)->assertCreated()
+            ->assertJsonPath('data.estado', 'preinternacion')
+            ->assertJsonPath('data.medico', 'MEDICO QA')->json('data.id');
+        $this->assertDatabaseHas('internaciones_compartidas', [
+            'id' => $id, 'paciente_id' => $paciente, 'emergencia_id' => null, 'ci_activo' => 'QA123',
+        ]);
+        $this->postJson($url, $datos)->assertConflict();
+
+        $this->permisos = ['INTERNACION_GESTIONAR'];
+        $this->getJson('/api/internaciones-compartidas')->assertOk()
+            ->assertJsonPath('data.0.id', $id)
+            ->assertJsonPath('data.0.datosPaciente.responsableNombre', 'RESPONSABLE QA');
+        $this->patchJson('/api/internaciones-compartidas/'.$id, [
+            'revision' => 1, 'estado' => 'confirmada', 'sala' => '105', 'cama' => 'A',
+        ])->assertOk()->assertJsonPath('data.estado', 'confirmada');
+        $this->assertDatabaseHas('internaciones_compartidas', ['id' => $id, 'cama_activa' => '105|A', 'revision' => 2]);
+    }
+
     public function test_la_revision_antigua_no_sobrescribe_la_identidad(): void
     {
         $cuenta = $this->abrir();

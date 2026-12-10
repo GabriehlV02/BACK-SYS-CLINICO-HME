@@ -10,6 +10,8 @@ use App\Services\SincronizarPortalEstudios;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
@@ -21,33 +23,114 @@ use Throwable;
 
 class EstudiosController
 {
+    public function pendientesInforme(Request $request, AccesoCompartido $acceso): JsonResponse
+    {
+        if (! $acceso->esAdministrador($request->user()->id)) {
+            $acceso->exigir($request->user()->id, 'ESTUDIOS_PUBLICAR');
+        }
+        $request->validate(['page' => ['sometimes', 'integer', 'min:1'], 'buscar' => ['nullable', 'string', 'max:200']]);
+        $consulta = DB::table('estudios')->leftJoin('pacientes', 'pacientes.id', '=', 'estudios.paciente_id')
+            ->leftJoin('recordatorios_informes as r', function ($join): void {
+                $join->on('r.estudio_id', '=', 'estudios.id')->on('r.medico_id', '=', 'estudios.medico_informante_id');
+            })
+            ->where('estudios.estado', 'REALIZADO')->whereNull('estudios.informe')
+            ->whereIn('estudios.tipo', ['TOMOGRAFIA', 'ECOGRAFIA', 'ECOCARDIOGRAMA', 'RADIOGRAFIA'])
+            ->when($request->filled('buscar'), function ($query) use ($request): void {
+                $texto = '%'.mb_strtolower($request->string('buscar')->trim()->value()).'%';
+                $query->where(function ($query) use ($texto): void {
+                    foreach (['estudios.nombre', 'estudios.medico_informante_nombre', 'pacientes.nombres', 'pacientes.apellido_paterno', 'pacientes.apellido_materno', 'pacientes.ci'] as $campo) {
+                        $query->orWhereRaw('LOWER('.$campo.') LIKE ?', [$texto]);
+                    }
+                });
+            })->orderBy('estudios.asignado_en')->orderBy('estudios.id')
+            ->select(['estudios.*', 'pacientes.nombres', 'pacientes.apellido_paterno', 'pacientes.apellido_materno', 'pacientes.ci', 'r.updated_at as ultimo_recordatorio']);
+        $pagina = $consulta->paginate(25);
+        $pagina->setCollection($this->completarIdentidades($pagina->getCollection()));
+
+        return response()->json($pagina)->header('Cache-Control', 'no-store');
+    }
+
+    public function notificarInforme(Request $request, string $estudio, AccesoCompartido $acceso): JsonResponse
+    {
+        if (! $acceso->esAdministrador($request->user()->id)) {
+            $acceso->exigir($request->user()->id, 'ESTUDIOS_PUBLICAR');
+        }
+        DB::transaction(function () use ($request, $estudio): void {
+            $fila = DB::table('estudios')->where('id', $estudio)->lockForUpdate()->first() ?? abort(404);
+            abort_unless($fila->estado === 'REALIZADO' && $fila->informe === null, 422, 'El estudio ya no está pendiente de informe.');
+            $medico = DB::connection('usuarios')->table('profesionales as p')->join('usuarios_sistema as u', 'u.id', '=', 'p.usuario_id')
+                ->where('p.id', $fila->medico_informante_id)->where('u.estado', 'ACTIVO')->where('p.activo', true)->first(['p.id', 'p.usuario_id']);
+            abort_unless($medico, 422, 'El estudio necesita un médico asignado con una cuenta activa.');
+            $anterior = DB::table('recordatorios_informes')->where('estudio_id', $estudio)->first();
+            abort_if($anterior && $anterior->destinatario_id === $medico->usuario_id && Carbon::parse($anterior->updated_at)->gt(now()->subMinutes(15)), 429, 'Ya se notificó al médico. Puedes reenviar el recordatorio después de 15 minutos.');
+            DB::table('recordatorios_informes')->updateOrInsert(['estudio_id' => $estudio], [
+                'medico_id' => $medico->id, 'destinatario_id' => $medico->usuario_id, 'enviado_por' => $request->user()->id,
+                'envios' => ($anterior->envios ?? 0) + 1, 'created_at' => $anterior->created_at ?? now(), 'updated_at' => now(),
+            ]);
+        }, 3);
+
+        return response()->json(['message' => 'Recordatorio enviado al médico asignado.']);
+    }
+
+    public function recordatorios(Request $request): JsonResponse
+    {
+        $filas = DB::table('recordatorios_informes as r')->join('estudios as e', 'e.id', '=', 'r.estudio_id')
+            ->where('r.destinatario_id', $request->user()->id)->whereColumn('e.medico_informante_id', 'r.medico_id')
+            ->where('e.estado', 'REALIZADO')->whereNull('e.informe')->orderByDesc('r.updated_at')->limit(50)
+            ->get(['r.estudio_id', 'r.updated_at', 'e.nombre']);
+
+        return response()->json(['data' => $filas->map(fn (object $fila): array => ['id' => $fila->estudio_id,
+            'titulo' => 'Informe de estudio pendiente', 'mensaje' => 'Imagenología solicita el informe de '.$fila->nombre.'. Revisa Estudios asignados.', 'fecha' => $fila->updated_at])])->header('Cache-Control', 'no-store');
+    }
+
     public function biblioteca(): JsonResponse
     {
-        return response()->json(['data' => DB::table('estudios')->join('pacientes', 'pacientes.id', '=', 'estudios.paciente_id')
+        return response()->json(['data' => DB::table('estudios')->leftJoin('pacientes', 'pacientes.id', '=', 'estudios.paciente_id')
             ->whereIn('estudios.tipo', ['TOMOGRAFIA', 'ECOGRAFIA', 'ECOCARDIOGRAMA', 'RADIOGRAFIA'])
-            ->orderByDesc('estudios.solicitado_en')->get(['estudios.id', 'estudios.paciente_id', 'estudios.tipo', 'estudios.nombre', 'estudios.estado', 'estudios.indicaciones', 'estudios.solicitado_en', 'pacientes.nombres', 'pacientes.apellido_paterno', 'pacientes.apellido_materno', 'pacientes.ci'])]);
+            ->orderByDesc('estudios.solicitado_en')->get(['estudios.id', 'estudios.paciente_id', 'estudios.atencion_id', 'estudios.tipo', 'estudios.nombre', 'estudios.estado', 'estudios.indicaciones', 'estudios.solicitado_en', 'pacientes.nombres', 'pacientes.apellido_paterno', 'pacientes.apellido_materno', 'pacientes.ci'])->pipe(fn ($filas) => $this->completarIdentidades($filas))]);
     }
 
     public function agenda(): JsonResponse
     {
-        return response()->json(['data' => DB::table('estudios')->join('pacientes', 'pacientes.id', '=', 'estudios.paciente_id')
+        return response()->json(['data' => DB::table('estudios')->leftJoin('pacientes', 'pacientes.id', '=', 'estudios.paciente_id')
             ->whereIn('estudios.estado', ['SOLICITADO', 'EN_PROCESO'])->whereIn('estudios.tipo', ['TOMOGRAFIA', 'ECOGRAFIA', 'ECOCARDIOGRAMA', 'RADIOGRAFIA'])
-            ->orderBy('estudios.solicitado_en')->get(['estudios.*', 'pacientes.nombres', 'pacientes.apellido_paterno', 'pacientes.apellido_materno', 'pacientes.ci'])]);
+            ->orderBy('estudios.solicitado_en')->get(['estudios.*', 'pacientes.nombres', 'pacientes.apellido_paterno', 'pacientes.apellido_materno', 'pacientes.ci'])->pipe(fn ($filas) => $this->completarIdentidades($filas))]);
     }
 
     public function interpretaciones(Request $request): JsonResponse
     {
-        return response()->json(['data' => $this->asignados($request)->join('pacientes', 'pacientes.id', '=', 'estudios.paciente_id')
+        return response()->json(['data' => $this->asignados($request)->leftJoin('pacientes', 'pacientes.id', '=', 'estudios.paciente_id')
             ->where('estudios.estado', 'REALIZADO')->whereNull('estudios.informe')->whereIn('estudios.tipo', ['TOMOGRAFIA', 'ECOGRAFIA', 'ECOCARDIOGRAMA', 'RADIOGRAFIA'])
-            ->orderBy('estudios.realizado_en')->get(['estudios.*', 'pacientes.nombres', 'pacientes.apellido_paterno', 'pacientes.apellido_materno', 'pacientes.ci'])]);
+            ->orderBy('estudios.realizado_en')->get(['estudios.*', 'pacientes.nombres', 'pacientes.apellido_paterno', 'pacientes.apellido_materno', 'pacientes.ci'])->pipe(fn ($filas) => $this->completarIdentidades($filas))]);
     }
 
     public function interpretacionesRealizadas(Request $request): JsonResponse
     {
-        return response()->json(['data' => $this->asignados($request)->join('pacientes', 'pacientes.id', '=', 'estudios.paciente_id')
+        return response()->json(['data' => $this->asignados($request)->leftJoin('pacientes', 'pacientes.id', '=', 'estudios.paciente_id')
             ->whereIn('estudios.estado', ['INFORMADO', 'ENTREGADO'])->whereNotNull('estudios.informe')
             ->whereIn('estudios.tipo', ['TOMOGRAFIA', 'ECOGRAFIA', 'ECOCARDIOGRAMA', 'RADIOGRAFIA'])
-            ->orderByDesc('estudios.informado_en')->get(['estudios.*', 'pacientes.nombres', 'pacientes.apellido_paterno', 'pacientes.apellido_materno', 'pacientes.ci'])]);
+            ->orderByDesc('estudios.informado_en')->get(['estudios.*', 'pacientes.nombres', 'pacientes.apellido_paterno', 'pacientes.apellido_materno', 'pacientes.ci'])->pipe(fn ($filas) => $this->completarIdentidades($filas))]);
+    }
+
+    private function completarIdentidades(Collection $filas): Collection
+    {
+        $atenciones = $filas->pluck('atencion_id')->filter()->unique();
+        $emergencias = $atenciones->isEmpty() ? collect() : DB::table('emergencias')->whereIn('atencion_id', $atenciones)->get()->keyBy('atencion_id');
+
+        return $filas->map(function (object $fila) use ($emergencias): object {
+            $emergencia = $emergencias->get($fila->atencion_id ?? '');
+            $fila->origen = $emergencia ? 'Emergencias' : null;
+            if (! $fila->paciente_id) {
+                $datos = json_decode($emergencia->datos_ingreso ?? '{}', true) ?: [];
+                $identidad = $datos['identidad'] ?? json_decode($emergencia->identidad_provisional ?? '{}', true) ?: [];
+                $fila->nombres = trim(($identidad['nombres'] ?? '').' '.($identidad['apellidos'] ?? '')) ?: 'PACIENTE SIN IDENTIFICAR';
+                $fila->apellido_paterno = '';
+                $fila->apellido_materno = '';
+                $fila->ci = $identidad['documento'] ?? '';
+            }
+
+            return $fila;
+        });
     }
 
     public function subirArchivo(Request $request, string $estudio): JsonResponse
@@ -62,7 +145,7 @@ class EstudiosController
         abort_unless($actual, 404);
         abort_unless(in_array($actual->tipo, ['TOMOGRAFIA', 'ECOGRAFIA', 'ECOCARDIOGRAMA', 'RADIOGRAFIA'], true), 422);
         $data = $request->validate([
-            'archivo' => ['required_without:orthanc_id', 'prohibits:orthanc_id', 'file', 'max:65536', 'mimes:pdf,jpg,jpeg,png,webp,dcm,dicom,zip,rar'],
+            'archivo' => ['required_without:orthanc_id', 'prohibits:orthanc_id', 'file', 'mimes:pdf,jpg,jpeg,png,webp,dcm,dicom,zip,rar'],
             'orthanc_id' => ['required_without:archivo', 'prohibits:archivo', 'string', 'regex:/^[a-f0-9]{8}(?:-[a-f0-9]{8}){4}$/'],
             'medico_informante_id' => ['required', 'uuid'],
         ]);
