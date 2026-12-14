@@ -11,6 +11,7 @@ use App\Flows\Emergencias\Http\EmergenciasController;
 use App\Flows\Emergencias\Http\SolicitudesEstudiosEmergenciaController;
 use App\Flows\Farmacia\Http\CatalogoCompartidoController;
 use App\Flows\Farmacia\Http\FarmaciaAlmacenController;
+use App\Flows\Farmacia\Http\MedicamentosController;
 use App\Flows\Farmacia\Http\FarmaciaInventariosController;
 use App\Flows\Farmacia\Http\FarmaciaSucursalesController;
 use App\Flows\Farmacia\Http\ReporteVentasFarmaciaController;
@@ -36,6 +37,7 @@ use App\Http\Controllers\ConfiguracionSignosVitalesController;
 use App\Http\Controllers\DevolucionesFarmaciaController;
 use App\Http\Controllers\DiagnosticosController;
 use App\Http\Controllers\EstudiosPacientePortalController;
+use App\Http\Controllers\FarmaciaDescargosController;
 use App\Http\Controllers\HistorialAtencionPortalController;
 use App\Http\Controllers\HorariosConsultaController;
 use App\Http\Controllers\InstrumentalQuirurgicoController;
@@ -74,6 +76,9 @@ Route::post('/recuperar-contrasena', SolicitarRecuperacionContrasenaController::
 Route::post('/restablecer-contrasena', RestablecerContrasenaController::class)->middleware('throttle:restablecer-contrasena');
 
 Route::middleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class])->group(function (): void {
+    Route::get('/v1/farmacia/descargos/historicos', [FarmaciaDescargosController::class, 'index']);
+    Route::post('/v1/farmacia/descargos/historicos', [FarmaciaDescargosController::class, 'store']);
+    Route::get('/v1/farmacia/reportes/descargos', [FarmaciaDescargosController::class, 'reporte']);
     Route::get('/v1/emergencias/activos', [ActivosEmergenciasController::class, 'index']);
     Route::post('/v1/emergencias/activos', [ActivosEmergenciasController::class, 'store']);
     Route::get('/v1/emergencias/activos/{activo}/foto', [ActivosEmergenciasController::class, 'foto'])->whereNumber('activo');
@@ -217,6 +222,9 @@ Route::middleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::c
         Route::get('/farmacia/devoluciones', [DevolucionesFarmaciaController::class, 'index']);
         Route::post('/farmacia/devoluciones', [DevolucionesFarmaciaController::class, 'store']);
         Route::get('/farmacia/productos', [FarmaciaAlmacenController::class, 'index']);
+        Route::get('/farmacia/medicamentos/opciones', [MedicamentosController::class, 'opciones']);
+        Route::post('/farmacia/medicamentos/catalogos/{catalogo}', [MedicamentosController::class, 'catalogo'])->whereIn('catalogo', ['presentaciones', 'familias']);
+        Route::post('/farmacia/medicamentos', [MedicamentosController::class, 'store']);
         Route::post('/farmacia/productos', [FarmaciaAlmacenController::class, 'store']);
         Route::get('/farmacia/almacen', [FarmaciaAlmacenController::class, 'index']);
         Route::get('/farmacia/almacen/existencias', [FarmaciaAlmacenController::class, 'existencias']);
