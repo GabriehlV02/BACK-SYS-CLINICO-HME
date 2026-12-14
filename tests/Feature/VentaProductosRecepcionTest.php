@@ -32,7 +32,7 @@ class VentaProductosRecepcionTest extends TestCase
             'caja_usuario (caja_id integer, usuario_id text)',
             'sucursal_usuario (sucursal_id integer, usuario_id text)',
             'almacen_usuario (almacen_id integer, usuario_id text)',
-            'clientes (id text primary key, nombre_razon_social text, activo boolean, created_at text, updated_at text)',
+            'clientes (id text primary key, nombre_razon_social text, nit_ci text, telefono text, correo text, activo boolean, created_at text, updated_at text)',
             'tipos_inventario (id integer primary key, tipo_base text, activo boolean)',
             'productos_base (id integer primary key, tipo_id integer, estado text)',
             'items_inventario (id integer primary key, producto_base_id integer, nombre_comercial text, precio_1 numeric, estado text)',
@@ -83,6 +83,28 @@ class VentaProductosRecepcionTest extends TestCase
         $this->assertDatabaseHas('carritos_venta', ['id' => $id, 'total' => 10, 'estado' => 'COMPLETADA']);
         $this->assertDatabaseCount('ventas_clinicas_salidas', 1);
         $this->assertEquals(1, DB::table('existencias_lote')->value('cantidad'));
+    }
+
+    public function test_reporte_filtra_por_usuario_y_fecha_incluso_para_administradores(): void
+    {
+        foreach ([
+            ['propia', 'user', '2026-12-10 23:59:59', 'COMPLETADA', 40],
+            ['ajena', 'otro', '2026-12-10 10:00:00', 'COMPLETADA', 80],
+            ['posterior', 'user', '2026-12-11 00:00:00', 'COMPLETADA', 90],
+            ['borrador', 'user', '2026-12-10 11:00:00', 'BORRADOR', 100],
+        ] as [$id, $usuario, $fecha, $estado, $total]) {
+            DB::table('carritos_venta')->insert([
+                'id' => $id, 'codigo' => $id, 'usuario_sistema_id' => $usuario,
+                'cobrada_en' => $fecha, 'estado' => $estado, 'total' => $total,
+            ]);
+        }
+        $url = '/api/v1/recepcion/reportes/ventas-propias';
+        $this->getJson($url.'?fecha_desde=2026-12-10&fecha_hasta=2026-12-10&usuario_id=otro')
+            ->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', 'propia')->assertJsonPath('total', 1)
+            ->assertJsonPath('monto', 40);
+        $this->getJson($url.'?fecha_hasta=2026-12-10')->assertOk()->assertJsonCount(1, 'data');
+        $this->getJson($url.'?fecha_desde=2026-12-11&fecha_hasta=2026-12-10')->assertUnprocessable();
+        $this->getJson($url)->assertOk()->assertJsonCount(2, 'data')->assertJsonPath('data.0.id', 'posterior');
     }
 
     public function test_rechaza_pagos_negativos_insuficientes_y_cambio_sin_efectivo(): void

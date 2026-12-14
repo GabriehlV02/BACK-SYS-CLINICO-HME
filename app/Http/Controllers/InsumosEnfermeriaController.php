@@ -3,15 +3,17 @@
 namespace App\Http\Controllers;
 
 use App\Flows\Autenticacion\AccesoCompartido;
+use App\Flows\Inventario\AlmacenesServicios;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 
 class InsumosEnfermeriaController extends Controller
 {
-    public function __construct(private AccesoCompartido $acceso) {}
+    public function __construct(private AccesoCompartido $acceso, private AlmacenesServicios $servicios) {}
 
     private function almacenes(): Builder
     {
@@ -33,14 +35,52 @@ class InsumosEnfermeriaController extends Controller
             ->whereIn('t.tipo_base', ['PRODUCTO', 'INSUMO'])->where('t.activo', true)->where('u.activo', true);
     }
 
-    public function opciones(): JsonResponse
+    public function configuracionAlmacenes(Request $request): JsonResponse
     {
+        $this->autorizarConfiguracion($request);
+
+        return response()->json([
+            'servicios' => DB::table('servicios_atencion_signos')->orderBy('nombre')->get(['id', 'nombre', 'almacen_id']),
+            'almacenes' => $this->almacenes()->orderBy('s.nombre')->orderBy('a.nombre')->get(['a.id', 'a.nombre', 's.nombre as sucursal']),
+        ])->header('Cache-Control', 'private, no-store');
+    }
+
+    public function guardarAlmacenServicio(Request $request, string $servicio): JsonResponse
+    {
+        $this->autorizarConfiguracion($request);
+        $datos = $request->validate(['almacen_id' => ['present', 'nullable', 'integer', 'min:1']]);
+        if ($datos['almacen_id'] !== null) {
+            $this->exigirAlmacen((int) $datos['almacen_id']);
+        }
+        abort_unless(DB::table('servicios_atencion_signos')->where('id', $servicio)->exists(), 404);
+        DB::table('servicios_atencion_signos')->where('id', $servicio)->update(['almacen_id' => $datos['almacen_id']]);
+
+        return response()->json(['message' => 'Almacén del servicio actualizado.']);
+    }
+
+    private function autorizarConfiguracion(Request $request): void
+    {
+        $id = $request->user()->id;
+        if (! $this->acceso->esAdministrador($id)) {
+            $this->acceso->exigir($id, 'INVENTARIO_GESTIONAR');
+            $this->acceso->exigir($id, 'SIGNOS_VITALES_REGISTRAR');
+        }
+    }
+
+    public function opciones(Request $request): JsonResponse
+    {
+        $datos = $request->validate(['area' => ['nullable', Rule::in(AlmacenesServicios::AREAS)]]);
+        $almacenes = $this->almacenes();
+        if (! empty($datos['area'])) {
+            $almacenes->where('a.id', $this->servicios->asignado($datos['area']));
+        }
+        $almacenes = $almacenes->orderBy('s.nombre')->orderBy('a.nombre')->get(['a.id', 'a.nombre', 's.nombre as sucursal']);
         $fechas = $this->acceso->conexion()->table('existencias_lote as e')->join('lotes_items as l', 'l.id', '=', 'e.lote_id')
-            ->whereIn('e.almacen_id', $this->almacenes()->pluck('a.id')->all())->where('e.cantidad', '>', 0)
+            ->whereIn('e.almacen_id', $almacenes->pluck('id'))->where('e.cantidad', '>', 0)
             ->selectRaw('l.item_id, COALESCE(MIN(CASE WHEN l.vencimiento >= ? THEN l.vencimiento END), MIN(l.vencimiento)) as fecha_vencimiento', [now()->toDateString()])->groupBy('l.item_id');
 
         return response()->json([
-            'almacenes' => $this->almacenes()->orderBy('s.nombre')->orderBy('a.nombre')->get(['a.id', 'a.nombre', 's.nombre as sucursal']),
+            'almacenes' => $almacenes,
             'catalogo' => $this->catalogo()->leftJoinSub($fechas, 'vigencia', 'vigencia.item_id', '=', 'i.id')->where('i.estado', 'ACTIVO')->where('p.estado', 'ACTIVO')->orderBy('i.nombre_comercial')
                 ->get(['i.id', 'i.nombre_comercial as nombre', 'i.clave as codigo', 'u.nombre as unidad', 'vigencia.fecha_vencimiento as fechaVencimiento']),
         ]);
@@ -48,7 +88,8 @@ class InsumosEnfermeriaController extends Controller
 
     public function stock(Request $request): JsonResponse
     {
-        $datos = $request->validate(['almacen_id' => ['required', 'integer', 'min:1']]);
+        $datos = $request->validate(['almacen_id' => ['required', 'integer', 'min:1'], 'area' => ['nullable', Rule::in(AlmacenesServicios::AREAS)]]);
+        $this->exigirAlmacenDelServicio($datos['area'] ?? null, (int) $datos['almacen_id']);
         $this->exigirAlmacen((int) $datos['almacen_id']);
         $stock = $this->acceso->conexion()->table('existencias_lote as e')->join('lotes_items as l', 'l.id', '=', 'e.lote_id')
             ->where('e.almacen_id', $datos['almacen_id'])->selectRaw('l.item_id, SUM(e.cantidad) as cantidad,
@@ -64,6 +105,13 @@ class InsumosEnfermeriaController extends Controller
     {
         if (! $this->acceso->esAdministrador($request->user()->id)) {
             $this->acceso->exigir($request->user()->id, 'FARMACIA_GESTIONAR');
+        }
+    }
+
+    private function exigirAlmacenDelServicio(?string $area, int $almacen): void
+    {
+        if ($area !== null) {
+            abort_unless($this->servicios->asignado($area) === $almacen, 409, 'Selecciona el almacén asignado al servicio o actualiza la vista.');
         }
     }
 
@@ -119,12 +167,14 @@ class InsumosEnfermeriaController extends Controller
     {
         $datos = $request->validate([
             'id' => ['required', 'uuid'], 'almacen_destino_id' => ['required', 'integer', 'min:1'],
+            'area' => ['nullable', Rule::in(AlmacenesServicios::AREAS)],
             'servicio' => ['required', 'string', 'max:120'], 'pacientes' => ['nullable', 'array', 'max:30'], 'pacientes.*' => ['string', 'max:120'],
             'observacion' => ['nullable', 'string', 'max:1000'], 'detalles' => ['required', 'array', 'min:1', 'max:30'],
             'detalles.*' => ['array:item_id,cantidad'], 'detalles.*.item_id' => ['required', 'integer', 'distinct', 'min:1'],
             'detalles.*.cantidad' => ['required', 'numeric', 'min:0.001', 'max:100000', 'decimal:0,3'],
         ]);
         $this->exigirAlmacen((int) $datos['almacen_destino_id']);
+        $this->exigirAlmacenDelServicio($datos['area'] ?? null, (int) $datos['almacen_destino_id']);
         $detalles = [];
         foreach ($datos['detalles'] as $detalle) {
             $item = $this->catalogo()->where('i.id', $detalle['item_id'])->where('i.estado', 'ACTIVO')->where('p.estado', 'ACTIVO')->first(['i.id', 'i.nombre_comercial as nombre', 'u.nombre as unidad']);

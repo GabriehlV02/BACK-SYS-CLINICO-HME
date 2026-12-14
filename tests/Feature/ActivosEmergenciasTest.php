@@ -31,7 +31,7 @@ class ActivosEmergenciasTest extends TestCase
             $this->postJson($ruta, [...$this->datos(), 'codigo' => 'AREA-'.$indice, 'marca' => 'Marca '.$indice, 'area' => 'otra'])->assertCreated();
         }
         foreach ($rutas as $indice => $ruta) {
-            $this->getJson($ruta)->assertOk()->assertJsonPath('total', 1)
+            $this->getJson($ruta)->assertOk()->assertJsonPath('total', 1)->assertJsonPath('data.0.almacen_id', 7)
                 ->assertJsonPath('data.0.codigo', 'AREA-'.$indice)
                 ->assertJsonPath('marcas', ['Marca '.$indice])->assertJsonCount(1, 'tipos');
         }
@@ -41,6 +41,30 @@ class ActivosEmergenciasTest extends TestCase
         $this->assertDatabaseHas('activos_emergencias', ['codigo' => 'AREA-3', 'area' => 'uci']);
         $this->assertDatabaseHas('activos_emergencias', ['codigo' => 'AREA-4', 'area' => 'quirofano']);
         $this->getJson('/api/v1/inventario/otra/activos')->assertNotFound();
+    }
+
+    public function test_asigna_almacen_al_servicio_y_lo_persiste_en_el_activo(): void
+    {
+        $this->autorizar();
+        DB::table('servicios_atencion_signos')->where('id', 'emergencias')->update(['almacen_id' => null]);
+        $db = DB::connection('usuarios');
+        $db->statement('CREATE TABLE sucursales_inventario (id bigint primary key, nombre text, activo boolean)');
+        $db->statement('CREATE TABLE almacenes_inventario (id bigint primary key, sucursal_id bigint, nombre text, activo boolean)');
+        $db->table('sucursales_inventario')->insert(['id' => 1, 'nombre' => 'HOSPITAL', 'activo' => true]);
+        $db->table('almacenes_inventario')->insert(['id' => 9, 'sucursal_id' => 1, 'nombre' => 'EMERGENCIAS', 'activo' => true]);
+        $this->mock(AccesoCompartido::class, function ($mock) use ($db): void {
+            $mock->shouldReceive('esAdministrador')->andReturnTrue();
+            $mock->shouldReceive('almacenesPermitidos')->andReturnNull();
+            $mock->shouldReceive('conexion')->andReturn($db);
+        });
+        $this->postJson('/api/v1/emergencias/activos', $this->datos())->assertUnprocessable();
+        $url = '/api/v1/enfermeria/almacenes-servicios';
+        $this->putJson($url.'/emergencias', ['almacen_id' => 99])->assertForbidden();
+        $this->putJson($url.'/emergencias', ['almacen_id' => 9])->assertOk();
+        $this->getJson($url)->assertOk()->assertJsonFragment(['id' => 'emergencias', 'almacen_id' => 9]);
+        $this->getJson('/api/v1/enfermeria/insumos/stock?area=emergencias&almacen_id=7')->assertConflict();
+        $this->postJson('/api/v1/emergencias/activos', [...$this->datos(), 'almacen_id' => 7])->assertCreated();
+        $this->assertDatabaseHas('activos_emergencias', ['area' => 'emergencias', 'almacen_id' => 9]);
     }
 
     public function test_las_fotos_no_se_consultan_desde_otra_area(): void
@@ -70,6 +94,7 @@ class ActivosEmergenciasTest extends TestCase
 
     private function autorizar(bool $permitir = true): void
     {
+        DB::table('servicios_atencion_signos')->update(['almacen_id' => 7]);
         $this->withoutMiddleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class]);
         $this->actingAs(new GenericUser(['id' => (string) Str::uuid()]));
         $this->mock(AccesoCompartido::class, function ($mock) use ($permitir): void {

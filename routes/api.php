@@ -81,6 +81,8 @@ Route::middleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::c
     Route::post('/v1/inventario/{area}/activos', [ActivosEmergenciasController::class, 'store'])->whereIn('area', ['triaje-ambulatorio', 'internacion', 'uci', 'quirofano']);
     Route::get('/v1/inventario/{area}/activos/{activo}/foto', [ActivosEmergenciasController::class, 'foto'])->whereIn('area', ['triaje-ambulatorio', 'internacion', 'uci', 'quirofano'])->whereNumber('activo');
     Route::get('/v1/enfermeria/insumos/opciones', [InsumosEnfermeriaController::class, 'opciones']);
+    Route::get('/v1/enfermeria/almacenes-servicios', [InsumosEnfermeriaController::class, 'configuracionAlmacenes']);
+    Route::put('/v1/enfermeria/almacenes-servicios/{servicio}', [InsumosEnfermeriaController::class, 'guardarAlmacenServicio']);
     Route::get('/v1/pacientes/{paciente}/movimientos', MovimientosPacienteController::class)->whereUuid('paciente');
     Route::get('/v1/enfermeria/insumos/stock', [InsumosEnfermeriaController::class, 'stock']);
     Route::get('/v1/enfermeria/insumos/solicitudes', [InsumosEnfermeriaController::class, 'index']);
@@ -94,6 +96,7 @@ Route::middleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::c
     Route::patch('/v1/instrumental/{id}/cantidad', [InstrumentalQuirurgicoController::class, 'actualizarCantidad'])->whereUuid('id');
     Route::get('/v1/instrumental/{id}/imagen', [InstrumentalQuirurgicoController::class, 'imagen'])->whereUuid('id');
     Route::get('/v1/recepcion/ventas/opciones', [VentaProductosRecepcionController::class, 'opciones']);
+    Route::get('/v1/recepcion/reportes/ventas-propias', [VentaProductosRecepcionController::class, 'reportePropio']);
     Route::get('/v1/recepcion/clientes/{cliente}/ventas', [VentaProductosRecepcionController::class, 'historial'])->whereUuid('cliente');
     Route::post('/v1/recepcion/ventas', [VentaProductosRecepcionController::class, 'store']);
     Route::post('/v1/recepcion/preventas', [VentaProductosRecepcionController::class, 'preventa']);

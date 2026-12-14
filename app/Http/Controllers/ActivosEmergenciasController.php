@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Flows\Autenticacion\AccesoCompartido;
+use App\Flows\Inventario\AlmacenesServicios;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
@@ -15,7 +16,7 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class ActivosEmergenciasController extends Controller
 {
-    public function __construct(private AccesoCompartido $acceso) {}
+    public function __construct(private AccesoCompartido $acceso, private AlmacenesServicios $servicios) {}
 
     private function area(Request $request): string
     {
@@ -24,7 +25,7 @@ class ActivosEmergenciasController extends Controller
 
     private function autorizar(Request $request): void
     {
-        if (! $this->acceso->esAdministrador((string) $request->user()->id)) {
+        if (! $request->attributes->getBoolean('solo_activos_fijos') && ! $this->acceso->esAdministrador((string) $request->user()->id)) {
             $this->acceso->exigir((string) $request->user()->id, 'INVENTARIO_GESTIONAR');
         }
     }
@@ -40,7 +41,7 @@ class ActivosEmergenciasController extends Controller
             'foto' => ['nullable', Rule::in(['con', 'sin'])],
             'page' => ['nullable', 'integer', 'min:1'],
         ]);
-        $consulta = DB::table('activos_emergencias')->where('area', $this->area($request))->select('id', 'nombre', 'tipo', 'cantidad', 'marca', 'medidas', 'codigo', 'piezas', 'observaciones')
+        $consulta = DB::table('activos_emergencias')->where('area', $this->area($request))->select('id', 'nombre', 'tipo', 'cantidad', 'marca', 'medidas', 'codigo', 'piezas', 'observaciones', 'almacen_id')
             ->selectRaw('CASE WHEN foto_path IS NULL THEN 0 ELSE 1 END as tiene_foto');
         if (! empty($filtros['buscar'])) {
             $buscar = '%'.mb_strtolower($filtros['buscar']).'%';
@@ -67,6 +68,7 @@ class ActivosEmergenciasController extends Controller
         return response()->json([
             'data' => $pagina->items(),
             'total' => $pagina->total(), 'page' => $pagina->currentPage(), 'last_page' => $pagina->lastPage(),
+            'almacen_id' => $this->servicios->asignado($this->area($request)),
             'marcas' => DB::table('activos_emergencias')->where('area', $this->area($request))->whereNotNull('marca')->distinct()->orderBy('marca')->pluck('marca'),
             'tipos' => DB::table('activos_emergencias')->where('area', $this->area($request))->distinct()->orderBy('tipo')->pluck('tipo'),
         ]);
@@ -75,6 +77,8 @@ class ActivosEmergenciasController extends Controller
     public function store(Request $request): JsonResponse
     {
         $this->autorizar($request);
+        $almacen = $this->servicios->asignado($this->area($request));
+        abort_if($almacen === null, 422, 'Asigna un almacén al servicio desde Enfermera administradora.');
         $request->merge(['codigo' => mb_strtoupper(trim((string) $request->input('codigo')))]);
         $datos = $request->validate([
             'nombre' => ['required', 'string', 'max:180'],
@@ -91,7 +95,7 @@ class ActivosEmergenciasController extends Controller
         unset($datos['foto']);
         try {
             $id = DB::table('activos_emergencias')->insertGetId([
-                ...$datos, 'area' => $this->area($request), 'foto_path' => $foto, 'registrado_por' => (string) $request->user()->id,
+                ...$datos, 'area' => $this->area($request), 'almacen_id' => $almacen, 'foto_path' => $foto, 'registrado_por' => (string) $request->user()->id,
                 'created_at' => now(), 'updated_at' => now(),
             ]);
         } catch (\Throwable $error) {

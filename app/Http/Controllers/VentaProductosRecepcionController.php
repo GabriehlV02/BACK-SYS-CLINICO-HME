@@ -7,6 +7,7 @@ use App\Flows\Autenticacion\AccesoCompartido;
 use Illuminate\Database\Connection;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
@@ -66,6 +67,51 @@ class VentaProductosRecepcionController extends Controller
         $asignaciones = $this->asignacionesVenta($db, $id);
 
         return response()->json(['data' => $cajas->map(fn ($caja) => ['id' => $caja->id, 'nombre' => $caja->nombre, 'codigo' => $caja->codigo, 'sucursal_id' => $caja->sucursal_id, 'sucursal' => $caja->sucursal, 'almacenes' => $almacenes->where('caja_id', $caja->id)->values()]), 'asignacion_usuario' => $asignaciones->count() === 1 ? $asignaciones->first() : null, 'cantidad_asignaciones' => $asignaciones->count()]);
+    }
+
+    public function reportePropio(Request $request, AccesoCompartido $acceso): JsonResponse
+    {
+        $usuarioId = $request->user()->id;
+        if (! $acceso->esAdministrador($usuarioId)) {
+            $acceso->exigir($usuarioId, 'RECEPCION_CAJA_VER');
+        }
+        $datos = $request->validate([
+            'fecha_desde' => ['nullable', 'date_format:Y-m-d'],
+            'fecha_hasta' => ['nullable', 'date_format:Y-m-d', Rule::when($request->filled('fecha_desde'), 'after_or_equal:fecha_desde')],
+            'page' => ['nullable', 'integer', 'min:1'],
+        ]);
+        $db = $acceso->conexion();
+        $zona = config('app.timezone');
+        $consulta = $db->table('carritos_venta as v')
+            ->where('v.usuario_sistema_id', $usuarioId)
+            ->where('v.estado', 'COMPLETADA')
+            ->whereNotNull('v.cobrada_en')
+            ->when($datos['fecha_desde'] ?? null, fn ($query, string $desde) => $query->where('v.cobrada_en', '>=', $desde.' 00:00:00'))
+            ->when($datos['fecha_hasta'] ?? null, fn ($query, string $hasta) => $query->where('v.cobrada_en', '<', Carbon::parse($hasta, $zona)->addDay()->toDateString().' 00:00:00'));
+        $resumen = (clone $consulta)->selectRaw('COALESCE(SUM(v.total), 0) AS monto, MAX(v.cobrada_en) AS ultima')->first();
+        $ventas = $consulta->leftJoin('clientes as c', 'c.id', '=', 'v.cliente_id')
+            ->orderByDesc('v.cobrada_en')->orderByDesc('v.id')->paginate(50, [
+                'v.id', 'v.codigo', 'v.subtotal', 'v.descuento', 'v.total', 'v.cobrada_en',
+                'c.nit_ci', 'c.nombre_razon_social', 'c.telefono', 'c.correo',
+            ]);
+        $detalles = $db->table('carrito_venta_detalles')->whereIn('carrito_venta_id', $ventas->getCollection()->pluck('id'))
+            ->orderBy('created_at')->orderBy('id')
+            ->get(['id', 'carrito_venta_id', 'codigo_item', 'nombre_item', 'cantidad', 'precio_unitario', 'total'])->groupBy('carrito_venta_id');
+        $formatearFecha = fn (string $fecha): string => Carbon::parse($fecha, $zona)->toIso8601String();
+
+        return response()->json([
+            'data' => $ventas->getCollection()->map(fn (object $venta): array => [
+                'id' => $venta->id, 'codigo' => $venta->codigo, 'subtotal' => $venta->subtotal,
+                'descuento' => $venta->descuento, 'total' => $venta->total,
+                'cobrada_en' => $formatearFecha($venta->cobrada_en),
+                'cliente' => ['nit_ci' => $venta->nit_ci, 'nombre_razon_social' => $venta->nombre_razon_social ?? 'PÚBLICO GENERAL', 'telefono' => $venta->telefono, 'correo' => $venta->correo],
+                'detalles' => $detalles->get($venta->id, collect())->values(),
+            ]),
+            'total' => $ventas->total(),
+            'last_page' => $ventas->lastPage(),
+            'monto' => $resumen->monto,
+            'ultima' => $resumen->ultima ? $formatearFecha($resumen->ultima) : null,
+        ])->header('Cache-Control', 'private, no-store');
     }
 
     public function historial(Request $request, string $cliente, AccesoCompartido $acceso): JsonResponse
