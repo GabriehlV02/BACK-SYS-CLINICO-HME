@@ -276,6 +276,7 @@ class IntegracionContableTest extends TestCase
             $t->integer('producto_base_id');
             $t->integer('unidad_id');
             $t->string('nombre_comercial');
+            $t->string('codigo_barras')->nullable();
             $t->string('marca');
             $t->string('presentacion');
             $t->decimal('precio_1', 12, 2);
@@ -286,6 +287,7 @@ class IntegracionContableTest extends TestCase
         $schema->create('lotes_items', function (Blueprint $t): void {
             $t->integer('id')->primary();
             $t->integer('item_id');
+            $t->string('numero')->default('LOTE-QA');
             $t->date('vencimiento')->nullable();
         });
         $schema->create('existencias_lote', function (Blueprint $t): void {
@@ -329,10 +331,13 @@ class IntegracionContableTest extends TestCase
         $db->table('almacenes_inventario')->insert([['id' => 1, 'sucursal_id' => 1, 'activo' => true], ['id' => 2, 'sucursal_id' => 1, 'activo' => true]]);
         $db->table('existencias_lote')->where('id', 1)->update(['almacen_id' => 1]);
         $db->table('existencias_lote')->where('id', 2)->update(['almacen_id' => 2]);
-        $this->withToken($token)->getJson('/api/catalogo?almacen_id=1&solo_vendibles=1')->assertOk()->assertJsonPath('data.0.stock', 2.125);
+        $this->withToken($token)->getJson('/api/catalogo?almacen_id=1&solo_vendibles=1')->assertOk()->assertJsonPath('data.0.stock', 2.125)
+            ->assertJsonCount(1, 'data.0.lotes')->assertJsonPath('data.0.lotes.0.numero', 'LOTE-QA')->assertJsonPath('data.0.lotes.0.almacenId', 1)
+            ->assertJsonPath('data.0.lotes.0.stock', 2.125)->assertJsonPath('data.0.lotes.0.fechaVencimiento', null)->assertJsonPath('data.0.lotes.0.vendible', true);
         $this->withToken($token)->getJson('/api/catalogo?almacen_id=2&solo_vendibles=1')->assertOk()->assertJsonPath('data.0.stock', 3.25);
         $db->table('lotes_items')->where('id', 1)->update(['vencimiento' => now()->subDay()->toDateString()]);
-        $this->withToken($token)->getJson('/api/catalogo?almacen_id=1&solo_vendibles=1')->assertOk()->assertJsonPath('data.0.stock', 0)->assertJsonPath('data.0.fechaVencimiento', now()->subDay()->toDateString());
+        $this->withToken($token)->getJson('/api/catalogo?almacen_id=1&solo_vendibles=1')->assertOk()->assertJsonPath('data.0.stock', 0)->assertJsonPath('data.0.fechaVencimiento', now()->subDay()->toDateString())
+            ->assertJsonPath('data.0.lotes.0.vendible', false);
         $db->table('lotes_items')->insert(['id' => 2, 'item_id' => 1, 'vencimiento' => now()->toDateString()]);
         $db->table('existencias_lote')->insert(['id' => 3, 'lote_id' => 2, 'almacen_id' => 1, 'cantidad' => 4]);
         $this->withToken($token)->getJson('/api/catalogo?almacen_id=1&solo_vendibles=1')->assertOk()->assertJsonPath('data.0.stock', 4);

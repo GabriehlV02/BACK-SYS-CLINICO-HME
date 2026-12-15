@@ -219,6 +219,7 @@ class VentaProductosRecepcionController extends Controller
             'detalles.*.item_id' => ['required_without:detalles.*.servicio_id', 'integer', 'distinct'],
             'detalles.*.servicio_id' => ['required_without:detalles.*.item_id', 'integer', 'distinct'],
             'detalles.*.cita_id' => ['sometimes', 'integer', 'min:1', 'distinct'],
+            'detalles.*.lote_id' => ['nullable', 'integer', 'min:1'],
             'detalles.*.cantidad' => ['required', 'integer', 'min:1', 'max:100000'],
             'detalles.*.precio_unitario' => ['required', 'numeric', 'min:0', 'decimal:0,2'],
             'pagos' => ['present', 'array', 'max:10'],
@@ -239,6 +240,9 @@ class VentaProductosRecepcionController extends Controller
             throw ValidationException::withMessages(['pagos' => 'La preventa no debe registrar pagos ni deudas.']);
         }
         foreach ($datos['detalles'] as $linea) {
+            if (isset($linea['servicio_id'], $linea['lote_id'])) {
+                throw ValidationException::withMessages(['detalles' => 'Los servicios no admiten selección de lote.']);
+            }
             if (($datos['origen'] ?? null) === 'cocina' && isset($linea['servicio_id'])) {
                 throw ValidationException::withMessages(['detalles' => 'Las ventas de cocina al público general solo admiten productos e insumos.']);
             }
@@ -347,6 +351,14 @@ class VentaProductosRecepcionController extends Controller
                 if (! $item) {
                     throw ValidationException::withMessages(['detalles' => 'Uno de los productos o insumos no está activo.']);
                 }
+                if ($esPreventa && isset($linea['lote_id'])) {
+                    $loteDisponible = $db->table('existencias_lote as e')->join('lotes_items as l', 'l.id', '=', 'e.lote_id')
+                        ->where('e.almacen_id', $almacen->id)->where('l.item_id', $item->id)->where('l.id', $linea['lote_id'])->where('e.cantidad', '>', 0)
+                        ->where(fn ($q) => $q->whereNull('l.vencimiento')->orWhereDate('l.vencimiento', '>=', now()->toDateString()))->exists();
+                    if (! $loteDisponible) {
+                        throw ValidationException::withMessages(['detalles' => 'El lote seleccionado no está disponible para '.$item->nombre_comercial.'.']);
+                    }
+                }
                 $tipoPermitido = $item->tipo_base === 'INSUMO' ? 'Insumos' : 'Productos';
                 if (! in_array($tipoPermitido, json_decode($caja->tipos_item, true) ?? [], true)) {
                     throw ValidationException::withMessages(['caja_id' => 'La caja seleccionada no permite vender '.mb_strtolower($tipoPermitido).'.']);
@@ -413,6 +425,7 @@ class VentaProductosRecepcionController extends Controller
                 if (! $esPreventa) {
                     $existencias = $db->table('existencias_lote as e')->join('lotes_items as l', 'l.id', '=', 'e.lote_id')
                         ->where('e.almacen_id', $almacen->id)->where('l.item_id', $item->id)->where('e.cantidad', '>', 0)
+                        ->when(isset($linea['lote_id']), fn ($q) => $q->where('l.id', $linea['lote_id']))
                         ->where(fn ($q) => $q->whereNull('l.vencimiento')->orWhereDate('l.vencimiento', '>=', now()->toDateString()))
                         ->orderByRaw('CASE WHEN l.vencimiento IS NULL THEN 1 ELSE 0 END')->orderBy('l.vencimiento')->orderBy('e.id')->lockForUpdate()->get(['e.id', 'e.lote_id', 'e.cantidad']);
                     foreach ($existencias as $existencia) {

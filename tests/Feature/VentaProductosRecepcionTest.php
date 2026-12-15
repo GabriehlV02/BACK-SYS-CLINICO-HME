@@ -85,6 +85,99 @@ class VentaProductosRecepcionTest extends TestCase
         $this->assertEquals(1, DB::table('existencias_lote')->value('cantidad'));
     }
 
+    public function test_vende_solo_el_lote_elegido_aunque_otro_venza_antes(): void
+    {
+        DB::table('lotes_items')->where('id', 1)->update(['vencimiento' => '2098-01-01']);
+        DB::table('lotes_items')->insert(['id' => 2, 'item_id' => 1, 'vencimiento' => '2099-01-01']);
+        DB::table('existencias_lote')->insert(['id' => 2, 'lote_id' => 2, 'almacen_id' => 1, 'cantidad' => 5]);
+        $datos = $this->datos();
+        $datos['detalles'][0]['lote_id'] = 2;
+
+        $venta = $this->postJson('/api/v1/recepcion/ventas', $datos)->assertCreated()->json('data.id');
+
+        $this->assertDatabaseHas('existencias_lote', ['id' => 1, 'cantidad' => 3]);
+        $this->assertDatabaseHas('existencias_lote', ['id' => 2, 'cantidad' => 3]);
+        $this->assertDatabaseHas('ventas_clinicas_salidas', ['venta_id' => $venta, 'lote_id' => 2, 'cantidad' => 2]);
+        $this->assertDatabaseCount('ventas_clinicas_salidas', 1);
+        $this->postJson('/api/v1/recepcion/ventas', $datos)->assertCreated()->assertJsonPath('data.id', $venta);
+        $this->assertDatabaseHas('existencias_lote', ['id' => 2, 'cantidad' => 3]);
+    }
+
+    public function test_devuelve_422_si_el_lote_elegido_no_alcanza_sin_usar_otro_lote(): void
+    {
+        DB::table('lotes_items')->insert(['id' => 2, 'item_id' => 1, 'vencimiento' => null]);
+        DB::table('existencias_lote')->insert(['id' => 2, 'lote_id' => 2, 'almacen_id' => 1, 'cantidad' => 1]);
+        $datos = $this->datos();
+        $datos['detalles'][0]['lote_id'] = 2;
+
+        $this->postJson('/api/v1/recepcion/ventas', $datos)->assertUnprocessable()->assertJsonValidationErrors('detalles');
+
+        $this->assertDatabaseHas('existencias_lote', ['id' => 1, 'cantidad' => 3]);
+        $this->assertDatabaseHas('existencias_lote', ['id' => 2, 'cantidad' => 1]);
+        $this->assertDatabaseCount('carritos_venta', 0);
+        $this->assertDatabaseCount('ventas_clinicas_salidas', 0);
+    }
+
+    public function test_devuelve_422_si_el_lote_es_de_otro_producto(): void
+    {
+        DB::table('lotes_items')->insert(['id' => 2, 'item_id' => 99, 'vencimiento' => null]);
+        DB::table('existencias_lote')->insert(['id' => 2, 'lote_id' => 2, 'almacen_id' => 1, 'cantidad' => 10]);
+        $datos = $this->datos();
+        $datos['detalles'][0]['lote_id'] = 2;
+
+        $this->postJson('/api/v1/recepcion/ventas', $datos)->assertUnprocessable()->assertJsonValidationErrors('detalles');
+
+        $this->assertDatabaseHas('existencias_lote', ['id' => 2, 'cantidad' => 10]);
+        $this->assertDatabaseCount('carritos_venta', 0);
+    }
+
+    public function test_devuelve_422_si_el_lote_es_de_otro_almacen(): void
+    {
+        DB::table('lotes_items')->insert(['id' => 2, 'item_id' => 1, 'vencimiento' => null]);
+        DB::table('existencias_lote')->insert(['id' => 2, 'lote_id' => 2, 'almacen_id' => 99, 'cantidad' => 10]);
+        $datos = $this->datos();
+        $datos['detalles'][0]['lote_id'] = 2;
+
+        $this->postJson('/api/v1/recepcion/ventas', $datos)->assertUnprocessable()->assertJsonValidationErrors('detalles');
+
+        $this->assertDatabaseHas('existencias_lote', ['id' => 2, 'cantidad' => 10]);
+        $this->assertDatabaseCount('ventas_clinicas_salidas', 0);
+    }
+
+    public function test_devuelve_422_si_el_lote_elegido_esta_vencido(): void
+    {
+        DB::table('lotes_items')->insert(['id' => 2, 'item_id' => 1, 'vencimiento' => '2000-01-01']);
+        DB::table('existencias_lote')->insert(['id' => 2, 'lote_id' => 2, 'almacen_id' => 1, 'cantidad' => 10]);
+        $datos = $this->datos();
+        $datos['detalles'][0]['lote_id'] = 2;
+
+        $this->postJson('/api/v1/recepcion/ventas', $datos)->assertUnprocessable()->assertJsonValidationErrors('detalles');
+
+        $this->assertDatabaseHas('existencias_lote', ['id' => 2, 'cantidad' => 10]);
+        $this->assertDatabaseCount('carritos_venta', 0);
+    }
+
+    public function test_devuelve_422_si_un_servicio_incluye_un_lote(): void
+    {
+        $datos = $this->datos();
+        $datos['detalles'] = [['servicio_id' => 1, 'lote_id' => 1, 'cantidad' => 1, 'precio_unitario' => 5]];
+
+        $this->postJson('/api/v1/recepcion/ventas', $datos)->assertUnprocessable()->assertJsonValidationErrors('detalles');
+
+        $this->assertDatabaseCount('carritos_venta', 0);
+    }
+
+    public function test_preventa_devuelve_422_si_el_lote_seleccionado_no_esta_disponible(): void
+    {
+        $datos = [...$this->datos(), 'pagos' => []];
+        $datos['detalles'][0]['lote_id'] = 999;
+
+        $this->postJson('/api/v1/recepcion/preventas', $datos)->assertUnprocessable()->assertJsonValidationErrors('detalles');
+
+        $this->assertDatabaseCount('preventas_clinicas', 0);
+        $this->assertDatabaseHas('existencias_lote', ['id' => 1, 'cantidad' => 3]);
+    }
+
     public function test_reporte_filtra_por_usuario_y_fecha_incluso_para_administradores(): void
     {
         foreach ([
@@ -171,13 +264,14 @@ class VentaProductosRecepcionTest extends TestCase
     public function test_preventa_es_compartida_y_no_cobra_ni_descuenta_hasta_completarla(): void
     {
         $datos = [...$this->datos(), 'origen' => 'farmacia', 'pagos' => []];
+        $datos['detalles'][0]['lote_id'] = 1;
         $id = $this->postJson('/api/v1/recepcion/preventas', $datos)->assertCreated()->assertJsonPath('data.estado', 'BORRADOR')->json('data.id');
         $this->postJson('/api/v1/recepcion/preventas', $datos)->assertCreated()->assertJsonPath('data.id', $id);
         $this->assertDatabaseCount('carritos_venta', 1);
         $this->assertDatabaseCount('ventas_clinicas_solicitudes', 0);
         $this->assertDatabaseCount('ventas_clinicas_salidas', 0);
         $this->assertEquals(3, DB::table('existencias_lote')->value('cantidad'));
-        $this->getJson('/api/v1/recepcion/preventas/'.$id)->assertOk()->assertJsonPath('data.revision', 1)->assertJsonPath('data.detalles.0.cantidad', 2);
+        $this->getJson('/api/v1/recepcion/preventas/'.$id)->assertOk()->assertJsonPath('data.revision', 1)->assertJsonPath('data.detalles.0.cantidad', 2)->assertJsonPath('data.detalles.0.lote_id', 1);
         $this->getJson('/api/v1/recepcion/clientes/'.$datos['cliente_id'].'/ventas')->assertOk()->assertJsonPath('data.0.estado', 'BORRADOR');
         $cobro = [...$this->datos(), 'origen' => 'farmacia', 'solicitud_id' => '33333333-3333-4333-8333-333333333333', 'preventa_id' => $id, 'preventa_revision' => 1];
         $this->postJson('/api/v1/recepcion/ventas', $cobro)->assertCreated()->assertJsonPath('data.id', $id)->assertJsonPath('data.estado', 'COMPLETADA');
