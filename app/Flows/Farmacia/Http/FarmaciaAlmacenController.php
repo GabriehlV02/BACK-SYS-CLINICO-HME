@@ -57,6 +57,14 @@ class FarmaciaAlmacenController
                 'disponible' => (float) $item->disponible,
                 'minimo' => null,
                 'fechaVencimiento' => $item->fecha_vencimiento,
+                'detalle' => $db->table('items_inventario as item')
+                    ->join('productos_base as producto', 'producto.id', '=', 'item.producto_base_id')
+                    ->where('item.id', $item->id)
+                    ->first(['item.descripcion', 'item.presentacion', 'item.codigo_barras', 'item.precio_1', 'item.precio_2', 'producto.nombre as generico']),
+                'concentraciones' => $db->table('medicamento_componentes as componente')
+                    ->join('clasificaciones_inventario as familia', 'familia.id', '=', 'componente.familia_id')
+                    ->where('componente.item_id', $item->id)->orderBy('componente.posicion')
+                    ->get(['familia.nombre as familia', 'componente.concentracion', 'componente.unidad_concentracion']),
             ]);
 
         return response()->json([

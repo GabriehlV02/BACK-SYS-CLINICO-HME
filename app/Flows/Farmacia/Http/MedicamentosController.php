@@ -64,7 +64,7 @@ class MedicamentosController
             'componentes.*.unidad' => 'required|string|max:40',
             'cantidad' => 'required|integer|min:1|max:99999999', 'lote' => 'required|string|max:80',
             'vence' => 'required|date_format:Y-m-d', 'barras' => 'nullable|string|max:100',
-            'venta1' => 'nullable|numeric|decimal:0,2|min:0|max:99999999', 'venta2' => 'nullable|numeric|decimal:0,2|min:0|max:99999999',
+            'venta1' => 'required|numeric|decimal:0,2|min:0|max:99999999', 'venta2' => 'nullable|numeric|decimal:0,2|min:0|max:99999999',
         ]);
         try {
             $id = $db->transaction(function () use ($db, $request, $d) {

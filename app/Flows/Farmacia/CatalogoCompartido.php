@@ -36,7 +36,7 @@ class CatalogoCompartido
             ->where('i.estado', 'ACTIVO')->where('g.estado', 'ACTIVO')->where('t.activo', true)->where('u.activo', true)
             ->whereIn('t.tipo_base', ['PRODUCTO', 'INSUMO'])->orderBy('i.nombre_comercial')->orderBy('i.id')
             ->when($almacenes !== null, fn ($q) => $q->whereIn('i.id', $existencias->keys()))
-            ->get(['i.id', 'i.nombre_comercial', 'i.marca', 'i.presentacion', 'i.precio_1', 'i.precio_2', 'i.precio_3', 'g.nombre as generico', 't.tipo_base', 'u.nombre as unidad', 'c.nombre as categoria'])
+            ->get(['i.id', 'i.codigo_barras', 'i.nombre_comercial', 'i.marca', 'i.presentacion', 'i.precio_1', 'i.precio_2', 'i.precio_3', 'g.nombre as generico', 't.tipo_base', 'u.nombre as unidad', 'c.nombre as categoria'])
             ->map(fn (object $i): array => ['id' => 'item-'.$i->id, 'contableId' => $i->id, 'origen' => 'CONTABLE', 'codigo' => 'ITM-'.str_pad((string) $i->id, 6, '0', STR_PAD_LEFT),
                 'nombre' => $i->nombre_comercial, 'generico' => $i->generico, 'marca' => $i->marca, 'presentacion' => $i->presentacion,
                 'tipo' => strtolower($i->tipo_base), 'unidad' => $i->unidad, 'categoria' => $i->categoria ?? 'Sin categoría',
