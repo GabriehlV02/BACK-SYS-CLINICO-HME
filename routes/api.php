@@ -2,6 +2,7 @@
 
 use App\Flows\Atenciones\Http\EstanciasAtencionController;
 use App\Flows\Autenticacion\Http\CambiarContrasenaController;
+use App\Flows\Autenticacion\Http\HuellasController;
 use App\Flows\Autenticacion\Http\IniciarSesionController;
 use App\Flows\Autenticacion\Http\RestablecerContrasenaController;
 use App\Flows\Autenticacion\Http\SesionCompartidaController;
@@ -11,9 +12,9 @@ use App\Flows\Emergencias\Http\EmergenciasController;
 use App\Flows\Emergencias\Http\SolicitudesEstudiosEmergenciaController;
 use App\Flows\Farmacia\Http\CatalogoCompartidoController;
 use App\Flows\Farmacia\Http\FarmaciaAlmacenController;
-use App\Flows\Farmacia\Http\MedicamentosController;
 use App\Flows\Farmacia\Http\FarmaciaInventariosController;
 use App\Flows\Farmacia\Http\FarmaciaSucursalesController;
+use App\Flows\Farmacia\Http\MedicamentosController;
 use App\Flows\Farmacia\Http\ReporteVentasFarmaciaController;
 use App\Flows\Farmacia\Http\TomiChatController;
 use App\Flows\Imagenologia\Http\Controllers\OrthancController;
@@ -66,6 +67,8 @@ Route::get('/integraciones/portal/pacientes/{paciente}/estudios/{estudio}/{recur
 Route::get('/integraciones/portal/pacientes/{paciente}/signos-vitales', [ValoracionesSignosVitalesController::class, 'perfilPaciente'])->whereUuid('paciente')->middleware('throttle:60,1');
 Route::get('/integraciones/portal/pacientes/{paciente}/historial-mediciones', [ValoracionesSignosVitalesController::class, 'historialPerfilPaciente'])->whereUuid('paciente')->middleware('throttle:60,1');
 Route::get('/integraciones/portal/pacientes/{paciente}/historial-atenciones', HistorialAtencionPortalController::class)->whereUuid('paciente')->middleware('throttle:60,1');
+Route::post('/biometria/reto', [HuellasController::class, 'reto'])->middleware('throttle:30,1');
+Route::post('/biometria/login', [HuellasController::class, 'login'])->middleware('throttle:login-compartido');
 Route::post('/login', IniciarSesionController::class)->middleware('throttle:login-compartido');
 Route::middleware(VerificarIntegracionContable::class)->prefix('integraciones/contable')->group(function (): void {
     Route::get('/pacientes', ListarPacientesController::class);
