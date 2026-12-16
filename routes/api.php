@@ -85,9 +85,9 @@ Route::middleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::c
     Route::get('/v1/emergencias/activos', [ActivosEmergenciasController::class, 'index']);
     Route::post('/v1/emergencias/activos', [ActivosEmergenciasController::class, 'store']);
     Route::get('/v1/emergencias/activos/{activo}/foto', [ActivosEmergenciasController::class, 'foto'])->whereNumber('activo');
-    Route::get('/v1/inventario/{area}/activos', [ActivosEmergenciasController::class, 'index'])->whereIn('area', ['triaje-ambulatorio', 'internacion', 'uci', 'quirofano']);
-    Route::post('/v1/inventario/{area}/activos', [ActivosEmergenciasController::class, 'store'])->whereIn('area', ['triaje-ambulatorio', 'internacion', 'uci', 'quirofano']);
-    Route::get('/v1/inventario/{area}/activos/{activo}/foto', [ActivosEmergenciasController::class, 'foto'])->whereIn('area', ['triaje-ambulatorio', 'internacion', 'uci', 'quirofano'])->whereNumber('activo');
+    Route::get('/v1/inventario/{area}/activos', [ActivosEmergenciasController::class, 'index'])->whereIn('area', ['triaje-ambulatorio', 'internacion', 'uci', 'quirofano', 'ambulancia']);
+    Route::post('/v1/inventario/{area}/activos', [ActivosEmergenciasController::class, 'store'])->whereIn('area', ['triaje-ambulatorio', 'internacion', 'uci', 'quirofano', 'ambulancia']);
+    Route::get('/v1/inventario/{area}/activos/{activo}/foto', [ActivosEmergenciasController::class, 'foto'])->whereIn('area', ['triaje-ambulatorio', 'internacion', 'uci', 'quirofano', 'ambulancia'])->whereNumber('activo');
     Route::get('/v1/enfermeria/insumos/opciones', [InsumosEnfermeriaController::class, 'opciones']);
     Route::get('/v1/enfermeria/almacenes-servicios', [InsumosEnfermeriaController::class, 'configuracionAlmacenes']);
     Route::put('/v1/enfermeria/almacenes-servicios/{servicio}', [InsumosEnfermeriaController::class, 'guardarAlmacenServicio']);

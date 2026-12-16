@@ -6,7 +6,7 @@ use Illuminate\Support\Facades\DB;
 
 class AlmacenesServicios
 {
-    public const AREAS = ['triaje-ambulatorio', 'emergencias', 'internacion', 'uci', 'quirofano'];
+    public const AREAS = ['triaje-ambulatorio', 'emergencias', 'internacion', 'uci', 'quirofano', 'ambulancia'];
 
     public function asignado(string $area): ?int
     {
