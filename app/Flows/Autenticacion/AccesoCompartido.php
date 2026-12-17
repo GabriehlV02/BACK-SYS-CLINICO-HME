@@ -52,7 +52,13 @@ class AccesoCompartido
             'apellidos' => $usuario->apellidos, 'correo' => $usuario->correo, 'ci' => $usuario->ci,
             'rol' => $this->roles($usuario->id)->orderBy('r.nombre')->pluck('r.nombre')->implode(', '),
             'permisos' => array_map(fn (string $codigo): string => strtolower(str_replace('_', '.', $codigo)), $this->permisos($usuario->id)),
-            'tipoInicio' => 'admin_sistema'];
+            'tipoInicio' => 'admin_sistema',
+            'accesoLimitado' => $this->soloAlmacenFarmacia($usuario->id) ? 'almacen_farmacia' : null];
+    }
+
+    public function soloAlmacenFarmacia(string $usuarioId): bool
+    {
+        return $this->roles($usuarioId)->where('r.codigo', 'ALMACEN_FARMACIA')->exists();
     }
 
     public function emitir(object $usuario): array

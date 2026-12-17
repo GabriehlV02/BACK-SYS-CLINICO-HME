@@ -225,6 +225,9 @@ Route::middleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::c
         Route::get('/farmacia/devoluciones', [DevolucionesFarmaciaController::class, 'index']);
         Route::post('/farmacia/devoluciones', [DevolucionesFarmaciaController::class, 'store']);
         Route::get('/farmacia/productos', [FarmaciaAlmacenController::class, 'index']);
+        Route::get('/laboratorio/referencias', [\App\Http\Controllers\ReferenciasLaboratorioController::class, 'index']);
+        Route::post('/laboratorio/referencias', [\App\Http\Controllers\ReferenciasLaboratorioController::class, 'guardar']);
+        Route::put('/laboratorio/referencias/{referencia}', [\App\Http\Controllers\ReferenciasLaboratorioController::class, 'guardar'])->whereUuid('referencia');
         Route::get('/farmacia/medicamentos/opciones', [MedicamentosController::class, 'opciones']);
         Route::post('/farmacia/medicamentos/catalogos/{catalogo}', [MedicamentosController::class, 'catalogo'])->whereIn('catalogo', ['presentaciones', 'familias']);
         Route::post('/farmacia/medicamentos', [MedicamentosController::class, 'store']);

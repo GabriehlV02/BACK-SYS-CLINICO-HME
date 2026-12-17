@@ -15,6 +15,18 @@ class VerificarSesionCompartida
     public function handle(Request $request, Closure $next): Response
     {
         $usuario = $this->acceso->verificar($request->bearerToken());
+        if ($this->acceso->roles($usuario->id)->where('r.codigo', 'ALMACEN_FARMACIA')->exists()) {
+            $sesion = in_array($request->path(), ['api/session', 'api/logout', 'api/cambiar-contrasena'], true);
+            $consulta = $request->isMethod('GET') && $request->is(
+                'api/farmacia/tomi/sucursales', 'api/farmacia/tomi/sucursales/*',
+                'api/v1/farmacia/almacen/existencias', 'api/v1/farmacia/medicamentos/opciones',
+            );
+            $registro = $request->isMethod('POST') && $request->is(
+                'api/v1/farmacia/medicamentos', 'api/v1/farmacia/medicamentos/catalogos/presentaciones',
+                'api/v1/farmacia/medicamentos/catalogos/familias',
+            );
+            abort_unless($sesion || $consulta || $registro, 403, 'Esta cuenta solo tiene acceso al almacén de Farmacia.');
+        }
         $soloInventario = $this->acceso->roles($usuario->id)
             ->where('r.codigo', 'INVENTARIO_ESTERILIZACION')->exists();
         if ($soloInventario && ! in_array($request->path(), ['api/session', 'api/logout', 'api/cambiar-contrasena'], true) && ! $request->is('api/v1/instrumental', 'api/v1/instrumental/*')) {

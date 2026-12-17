@@ -17,7 +17,9 @@ class FarmaciaAlmacenController
     public function existencias(Request $request, AccesoCompartido $acceso): JsonResponse
     {
         $usuario = $request->user();
-        abort_unless($usuario && $acceso->esAdministrador($usuario->id), 403, 'Solo un administrador puede consultar almacenes de varias ubicaciones.');
+        abort_unless($usuario, 401);
+        $administrador = $acceso->esAdministrador($usuario->id);
+        abort_unless($administrador || $acceso->soloAlmacenFarmacia($usuario->id), 403, 'No tienes acceso a esta consulta de almacenes.');
 
         $datos = $request->validate([
             'sucursal_id' => ['required', 'integer', 'min:1'],
@@ -30,6 +32,9 @@ class FarmaciaAlmacenController
         abort_unless($sucursal, 404, 'La sucursal no existe o está inactiva.');
 
         $almacenesSolicitados = array_map('intval', $datos['almacenes']);
+        if (! $administrador) {
+            abort_if(array_diff($almacenesSolicitados, $acceso->almacenesPermitidos() ?? []) !== [], 403, 'Solo puedes consultar tu almacén asignado.');
+        }
         $almacenesValidos = $db->table('almacenes_inventario')->where('sucursal_id', $sucursal->id)->where('activo', true)
             ->whereIn('id', $almacenesSolicitados)->orderBy('nombre')->get(['id', 'nombre']);
         abort_if($almacenesValidos->count() !== count($almacenesSolicitados), 422, 'Selecciona almacenes activos que pertenezcan a la sucursal elegida.');
@@ -64,7 +69,7 @@ class FarmaciaAlmacenController
                 'concentraciones' => $db->table('medicamento_componentes as componente')
                     ->join('clasificaciones_inventario as familia', 'familia.id', '=', 'componente.familia_id')
                     ->where('componente.item_id', $item->id)->orderBy('componente.posicion')
-                    ->get(['familia.nombre as familia', 'componente.concentracion', 'componente.unidad_concentracion']),
+                    ->get(['familia.nombre as familia', 'componente.componente', 'componente.concentracion', 'componente.unidad_concentracion']),
             ]);
 
         return response()->json([
