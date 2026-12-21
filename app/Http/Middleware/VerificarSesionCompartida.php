@@ -25,7 +25,8 @@ class VerificarSesionCompartida
                 'api/v1/farmacia/medicamentos', 'api/v1/farmacia/medicamentos/catalogos/presentaciones',
                 'api/v1/farmacia/medicamentos/catalogos/familias',
             );
-            abort_unless($sesion || $consulta || $registro, 403, 'Esta cuenta solo tiene acceso al almacén de Farmacia.');
+            $edicion = in_array($request->method(), ['GET', 'PUT'], true) && preg_match('#^api/v1/farmacia/medicamentos/[0-9]+$#', $request->path());
+            abort_unless($sesion || $consulta || $registro || $edicion, 403, 'Esta cuenta solo tiene acceso al almacén de Farmacia.');
         }
         $soloInventario = $this->acceso->roles($usuario->id)
             ->where('r.codigo', 'INVENTARIO_ESTERILIZACION')->exists();

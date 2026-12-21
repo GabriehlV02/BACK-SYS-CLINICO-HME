@@ -72,6 +72,17 @@ class VentaProductosRecepcionTest extends TestCase
         return ['solicitud_id' => '22222222-2222-4222-8222-222222222222', 'cliente_id' => '11111111-1111-4111-8111-111111111111', 'caja_id' => 1, 'almacen_id' => 1, 'descuento' => 0, 'detalles' => [['item_id' => 1, 'cantidad' => $cantidad, 'precio_unitario' => 5]], 'pagos' => [['metodo' => 'Efectivo', 'monto' => $cantidad * 5]]];
     }
 
+    public function test_rechaza_vender_un_producto_con_precio_pendiente_sin_descontar_stock(): void
+    {
+        DB::table('items_inventario')->where('id', 1)->update(['precio_1' => null]);
+        $datos = $this->datos();
+        $datos['detalles'][0]['precio_unitario'] = 0;
+        $this->postJson('/api/v1/recepcion/ventas', $datos)->assertUnprocessable()
+            ->assertJsonValidationErrors('detalles');
+        $this->assertDatabaseHas('existencias_lote', ['id' => 1, 'cantidad' => 3]);
+        $this->assertDatabaseCount('carritos_venta', 0);
+    }
+
     public function test_pago_mixto_guarda_ambos_metodos_y_una_sola_salida(): void
     {
         $datos = $this->datos();
@@ -580,6 +591,57 @@ class VentaProductosRecepcionTest extends TestCase
         $this->assertDatabaseCount('carritos_venta', 2);
         $this->assertDatabaseCount('estudios', 1);
         $db->statement('CREATE TABLE estudios_radiografia (id text primary key, estudio_id text unique, created_at text, updated_at text)');
+        $this->postJson('/api/v1/recepcion/ordenes/recuperar')->assertOk()->assertJsonPath('pendientes', 0);
+        $this->assertDatabaseCount('estudios', 2);
+        $this->postJson('/api/v1/recepcion/ventas', $datos)->assertCreated()->assertJsonPath('ordenes_pendientes', false);
+        $this->assertDatabaseCount('carritos_venta', 2);
+    }
+
+    public function test_cobro_de_laboratorio_crea_estudio_pagado_y_reintenta_sin_duplicar(): void
+    {
+        $db = DB::connection();
+        $db->statement('ALTER TABLE clientes ADD COLUMN paciente_id text');
+        $db->statement('ALTER TABLE tipos_inventario ADD COLUMN nombre text');
+        $db->statement('CREATE TABLE pacientes (id text primary key)');
+        $db->statement('CREATE TABLE categorias_inventario (id integer primary key, nombre text)');
+        $db->statement('CREATE TABLE servicios (id integer primary key, nombre text, precio_venta numeric, tipo_id integer, categoria_id integer, estado text)');
+        $db->statement('CREATE TABLE ventas_clinicas_ordenes (id integer primary key autoincrement, venta_detalle_id text, unidad integer, paciente_id text, tipo text, cita_id integer unique, nombre text, procesada_en text, created_at text, updated_at text)');
+        $db->statement('CREATE TABLE estudios (id text primary key, paciente_id text, codigo text unique, tipo text, nombre text, estado text, estado_detalle text, solicitado_por text, solicitado_en text, venta_detalle_id text, venta_detalle_unidad integer, created_at text, updated_at text, unique (venta_detalle_id, venta_detalle_unidad))');
+        $db->statement('CREATE TABLE estudios_laboratorio (id text primary key, estudio_id text unique, created_at text, updated_at text)');
+        $paciente = '33333333-3333-4333-8333-333333333333';
+        $db->table('pacientes')->insert(['id' => $paciente]);
+        $db->table('clientes')->where('id', $this->datos()['cliente_id'])->update(['paciente_id' => $paciente]);
+        $db->table('tipos_inventario')->insert(['id' => 2, 'nombre' => 'LABORATORIOS', 'tipo_base' => 'SERVICIO', 'activo' => true]);
+        $db->table('servicios')->insert(['id' => 2, 'nombre' => 'HEMO', 'precio_venta' => 120, 'tipo_id' => 2, 'estado' => 'ACTIVO']);
+        $db->table('cajas')->where('id', 1)->update(['tipos_item' => '["Productos","Servicios"]']);
+        $datos = $this->datos();
+        $datos['detalles'] = [['servicio_id' => 2, 'cantidad' => 1, 'precio_unitario' => 120]];
+        unset($datos['caja_id'], $datos['almacen_id']);
+        $datos['usar_asignacion_usuario'] = true;
+        $datos['pagos'] = [['metodo' => 'Efectivo', 'monto' => 60], ['metodo' => 'QR', 'monto' => 60]];
+        $this->getJson('/api/v1/recepcion/ventas/opciones')->assertOk()->assertJsonPath('asignacion_usuario.caja_id', 1)->assertJsonPath('asignacion_usuario.almacen_id', 1);
+        $precioAlterado = $datos;
+        $precioAlterado['detalles'][0]['precio_unitario'] = 1;
+        $precioAlterado['pagos'] = [['metodo' => 'Efectivo', 'monto' => 1]];
+        $this->postJson('/api/v1/recepcion/ventas', $precioAlterado)->assertUnprocessable();
+        $this->assertDatabaseCount('carritos_venta', 0);
+        $this->assertDatabaseCount('estudios', 0);
+        $id = $this->postJson('/api/v1/recepcion/ventas', $datos)->assertCreated()->assertJsonPath('ordenes_pendientes', false)->json('data.id');
+        $this->postJson('/api/v1/recepcion/ventas', $datos)->assertCreated()->assertJsonPath('data.id', $id)->assertJsonPath('ordenes_pendientes', false);
+        $this->getJson('/api/v1/recepcion/ventas/solicitud/'.$datos['solicitud_id'])->assertOk()->assertJsonPath('data.id', $id);
+        $this->assertDatabaseCount('carritos_venta', 1);
+        $this->assertDatabaseCount('estudios', 1);
+        $this->assertDatabaseHas('estudios', ['paciente_id' => $paciente, 'tipo' => 'LABORATORIO', 'nombre' => 'HEMO']);
+        $this->assertDatabaseCount('estudios_laboratorio', 1);
+        $db->table('ventas_clinicas_ordenes')->update(['procesada_en' => null]);
+        $this->postJson('/api/v1/recepcion/ordenes/recuperar')->assertOk()->assertJsonPath('ventas_revisadas', 1)->assertJsonPath('pendientes', 0);
+        $this->assertDatabaseCount('estudios', 1);
+        $db->statement('DROP TABLE estudios_laboratorio');
+        $datos['solicitud_id'] = '44444444-4444-4444-8444-444444444444';
+        $this->postJson('/api/v1/recepcion/ventas', $datos)->assertCreated()->assertJsonPath('ordenes_pendientes', true);
+        $this->assertDatabaseCount('carritos_venta', 2);
+        $this->assertDatabaseCount('estudios', 1);
+        $db->statement('CREATE TABLE estudios_laboratorio (id text primary key, estudio_id text unique, created_at text, updated_at text)');
         $this->postJson('/api/v1/recepcion/ordenes/recuperar')->assertOk()->assertJsonPath('pendientes', 0);
         $this->assertDatabaseCount('estudios', 2);
         $this->postJson('/api/v1/recepcion/ventas', $datos)->assertCreated()->assertJsonPath('ordenes_pendientes', false);
