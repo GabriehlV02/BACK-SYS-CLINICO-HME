@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Flows\Autenticacion\AccesoCompartido;
 use App\Flows\Emergencias\Http\EmergenciasController;
 use Carbon\Carbon;
 use Illuminate\Database\QueryException;
@@ -13,9 +14,18 @@ use Illuminate\Validation\Rule;
 
 class InternacionesCompartidasController extends Controller
 {
+    private function puedeEditarAntecedentes(): bool
+    {
+        $id = request()->user()?->id;
+        if (!$id) return false;
+        $acceso = app(AccesoCompartido::class);
+        return $acceso->esAdministrador($id) || in_array('CONSULTAS_ATENDER', $acceso->permisos($id), true);
+    }
+
     public function index(): JsonResponse
     {
-        return response()->json(['data' => DB::table('internaciones_compartidas')->orderByDesc('created_at')->get()->map(fn (object $registro): array => $this->presentar($registro))])->header('Cache-Control', 'no-store');
+        $mostrar = $this->puedeEditarAntecedentes();
+        return response()->json(['data' => DB::table('internaciones_compartidas')->orderByDesc('created_at')->get()->map(fn (object $registro): array => $this->presentar($registro, $mostrar))])->header('Cache-Control', 'no-store');
     }
 
     public function store(Request $request, string $emergencia): JsonResponse
@@ -134,11 +144,17 @@ class InternacionesCompartidasController extends Controller
     {
         $datos = $request->validate([
             'revision' => ['required', 'integer', 'min:1'],
+            'antecedentes' => ['sometimes', 'array:vivienda,serviciosBasicos,alimentacion,habitos,hipertension,diabetes,tuberculosis,chagas,cardiopatia,asma,epoc,enfermedadRenal,otroPatologico,quirurgicos,alergicos,familiares', 'size:16'],
+            'antecedentes.*' => ['nullable', 'string', 'max:5000'],
             'estado' => ['sometimes', Rule::in(['confirmada', 'alta'])],
             'sala' => ['sometimes', 'required', 'string', 'max:100'], 'cama' => ['sometimes', 'required', 'string', 'max:100'],
             'tipoSala' => ['sometimes', 'string', 'max:100'], 'fechaIngreso' => ['sometimes', 'string', 'max:40'],
         ]);
 
+        if (isset($datos['antecedentes'])) {
+            abort_unless($this->puedeEditarAntecedentes(), 403);
+            $datos['antecedentes'] = array_map(fn ($valor) => $valor ?? '', $datos['antecedentes']);
+        }
         try {
             return DB::transaction(function () use ($internacion, $datos): JsonResponse {
                 $registro = DB::table('internaciones_compartidas')->where('id', $internacion)->lockForUpdate()->first() ?? abort(404);
@@ -170,9 +186,13 @@ class InternacionesCompartidasController extends Controller
         }
     }
 
-    private function presentar(object $registro): array
+    private function presentar(object $registro, ?bool $mostrar = null): array
     {
-        return [...json_decode($registro->datos, true), 'id' => $registro->id, 'revision' => $registro->revision, 'compartida' => true];
+        $datos = json_decode($registro->datos, true);
+        if (isset($datos['antecedentes']) && !($mostrar ?? $this->puedeEditarAntecedentes())) {
+            unset($datos['antecedentes']);
+        }
+        return [...$datos, 'id' => $registro->id, 'revision' => $registro->revision, 'compartida' => true];
     }
 
     private function cuenta(string $emergencia): array
