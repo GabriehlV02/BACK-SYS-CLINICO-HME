@@ -44,7 +44,9 @@ class CobrosEmergencia
         $descuento = array_sum(array_column($ingreso['pagos'] ?? [], 'descuento'));
         $pagado = array_sum(array_column($ingreso['pagos'] ?? [], 'importe'));
 
-        return ['subtotal' => round($subtotal, 2), 'descuento' => round($descuento, 2), 'pagado' => round($pagado, 2), 'saldo' => max(0, round($subtotal - $descuento - $pagado, 2))];
+        $neto = round($subtotal - $descuento - $pagado, 2);
+        return ['subtotal' => round($subtotal, 2), 'descuento' => round($descuento, 2), 'pagado' => round($pagado, 2),
+            'saldo' => max(0, $neto), 'saldoFavor' => max(0, -$neto)];
     }
 
     public function registrar(array $ingreso, array $datos, ?string $usuarioId, bool $liquidar = false): array
@@ -52,7 +54,7 @@ class CobrosEmergencia
         $id = $datos['id'] ?? (string) Str::uuid();
         foreach ($ingreso['pagos'] ?? [] as $pago) {
             if ($pago['id'] === $id) {
-                abort_unless($pago['solicitud'] === $datos, 409, 'Este identificador ya corresponde a otro cobro.');
+                abort_unless($pago['solicitud'] == $datos, 409, 'Este identificador ya corresponde a otro cobro.');
 
                 return $ingreso;
             }
@@ -61,10 +63,14 @@ class CobrosEmergencia
         $saldo = (int) round($resumen['saldo'] * 100);
         $descuento = (int) round(($datos['descuento'] ?? 0) * 100);
         $recibido = array_sum(array_map(fn (array $pago): int => (int) round($pago['monto'] * 100), $datos['pagos']));
-        if ($descuento > $saldo || (! $liquidar && $recibido + $descuento > $saldo) || ($liquidar && $recibido + $descuento < $saldo)) {
+        $anticipo = ! $liquidar && ($datos['anticipo'] ?? false);
+        if ($anticipo && ($descuento || !empty($datos['cambio']))) {
+            throw ValidationException::withMessages(['pagos' => 'Un anticipo no admite descuento ni cambio.']);
+        }
+        if ($descuento > $saldo || (! $liquidar && ! $anticipo && $recibido + $descuento > $saldo) || ($liquidar && $recibido + $descuento < $saldo)) {
             throw ValidationException::withMessages(['pagos' => 'El cobro y descuento deben corresponder al saldo real de la cuenta. Actualiza los cargos.']);
         }
-        $cambio = max(0, $recibido + $descuento - $saldo);
+        $cambio = $anticipo ? 0 : max(0, $recibido + $descuento - $saldo);
         $efectivo = array_sum(array_map(fn (array $pago): int => Str::upper($pago['metodo']) === 'EFECTIVO' ? (int) round($pago['monto'] * 100) : 0, $datos['pagos']));
         if ($cambio > $efectivo) {
             throw ValidationException::withMessages(['pagos' => 'Solo el efectivo puede generar cambio.']);
@@ -73,7 +79,7 @@ class CobrosEmergencia
             throw ValidationException::withMessages(['total' => 'El total cambió. Actualiza la cuenta antes de cobrar.']);
         }
         $ingreso['pagos'][] = ['id' => $id, 'importe' => ($recibido - $cambio) / 100, 'descuento' => $descuento / 100,
-            'cambio' => $cambio / 100, 'metodos' => $datos['pagos'], 'usuarioId' => $usuarioId, 'fecha' => now()->toIso8601String(), 'solicitud' => $datos];
+            'anticipo' => $anticipo, 'cambio' => $cambio / 100, 'metodos' => $datos['pagos'], 'usuarioId' => $usuarioId, 'fecha' => now()->toIso8601String(), 'solicitud' => $datos];
 
         return $ingreso;
     }
