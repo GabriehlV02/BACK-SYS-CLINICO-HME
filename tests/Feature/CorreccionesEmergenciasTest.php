@@ -139,6 +139,21 @@ class CorreccionesEmergenciasTest extends TestCase
         $this->getJson('/api/emergencias/solicitudes-estudios?area=imagenologia')->assertForbidden();
     }
 
+    public function test_anticipo_sin_consumos_se_aplica_a_cargos_posteriores_sin_cerrar(): void
+    {
+        $id = $this->abrir()['id'];
+        $pago = ['id' => (string) Str::uuid(), 'pagos' => [['metodo' => 'QR', 'monto' => 150]]];
+        $this->postJson("/api/emergencias/$id/pagos", $pago)->assertUnprocessable();
+        $pago['anticipo'] = true;
+        $this->postJson("/api/emergencias/$id/pagos", $pago)->assertOk()->assertJsonPath('resumenCobro.saldoFavor', 150);
+        $this->postJson("/api/emergencias/$id/pagos", $pago)->assertOk()->assertJsonCount(1, 'pagos');
+        $this->cargo($id);
+        $this->getJson('/api/emergencias')->assertJsonPath('cuentas.0.resumenCobro.saldoFavor', 50);
+        $this->cargo($id);
+        $this->getJson('/api/emergencias')->assertJsonPath('cuentas.0.resumenCobro.saldo', 50)
+            ->assertJsonPath('cuentas.0.resumenCobro.saldoFavor', 0)->assertJsonPath('cuentas.0.fin', null);
+    }
+
     public function test_los_pagos_parciales_persisten_y_sus_reintentos_no_duplican_el_cobro(): void
     {
         $id = $this->abrir()['id'];

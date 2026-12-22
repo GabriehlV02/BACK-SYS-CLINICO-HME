@@ -643,6 +643,36 @@ class EmergenciasController
         return preg_match('/^dosis\s+(única|unica)$/iu', trim($orden['frecuencia'] ?? '')) ? 1 : null;
     }
 
+    public function cargosRecepcion(Request $request, string $emergencia, CatalogoCompartido $catalogo): JsonResponse
+    {
+        $datos = $request->validate([
+            'id' => ['required', 'uuid'],
+            'items' => ['required', 'array', 'min:1', 'max:100'],
+            'items.*.itemId' => ['required', 'string', 'distinct', 'max:100'],
+            'items.*.cantidad' => ['required', 'integer', 'min:1', 'max:100000'],
+            'items.*.precio' => ['required', 'numeric', 'min:0'],
+        ]);
+        $catalogoActual = collect($catalogo->obtener())->keyBy('id');
+        return $this->actualizar($emergencia, function (array $ingreso) use ($datos, $catalogoActual, $request): array {
+            $lote = $datos['id'];
+            if (isset($ingreso['cargosRecepcion'][$lote])) {
+                abort_unless($ingreso['cargosRecepcion'][$lote] == $datos['items'], 409, 'El lote ya se registró con otros datos.');
+                return $ingreso;
+            }
+            foreach ($datos['items'] as $fila) {
+                $item = $catalogoActual->get($fila['itemId']);
+                abort_unless($item && (float) $item['precio'] === (float) $fila['precio'], 422, 'El catálogo cambió. Actualiza antes de cargar.');
+                $this->validarModalidadCobro($item, false);
+                abort_if($this->esProcedimiento($item) || (empty($item['modalidadCobro']) && preg_match('/^(hora|horas|hr|hrs)$/i', trim($item['unidad'] ?? ''))), 422, 'Registra este servicio desde Emergencias.');
+                $ingreso['consumos'][] = [...$item, 'itemId' => $item['id'], 'registroId' => (string) Str::uuid(),
+                    'cantidad' => (int) $fila['cantidad'], 'porHora' => false, 'inicio' => now()->toIso8601String(),
+                    'fin' => null, 'loteRecepcion' => $lote, 'usuarioId' => $request->user()->id];
+            }
+            $ingreso['cargosRecepcion'][$lote] = $datos['items'];
+            return $ingreso;
+        });
+    }
+
     public function consumo(Request $request, string $emergencia, CatalogoCompartido $catalogo): JsonResponse
     {
         $datos = $request->validate(['itemId' => ['required', 'string', 'max:100'], 'cantidad' => ['nullable', 'numeric', 'gt:0'], 'porHora' => ['required', 'boolean'], 'registroId' => ['required', 'uuid'], 'ordenId' => ['nullable', 'string', 'max:100']]);
@@ -1053,7 +1083,7 @@ class EmergenciasController
 
     public function pago(Request $request, string $emergencia): JsonResponse
     {
-        $datos = $request->validate(CobrosEmergencia::reglas());
+        $datos = $request->validate([...CobrosEmergencia::reglas(), 'anticipo' => ['sometimes', 'boolean']]);
 
         return $this->actualizar($emergencia, fn (array $ingreso): array => app(CobrosEmergencia::class)->registrar($ingreso, $datos, $request->user()?->id));
     }

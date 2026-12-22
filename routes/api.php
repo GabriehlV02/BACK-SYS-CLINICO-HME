@@ -187,6 +187,7 @@ Route::middleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::c
         Route::post('/{emergencia}/uso-enfermeria', 'usoEnfermeria');
         Route::post('/recuperar-consumos-inventario', 'recuperarConsumosInventario');
         Route::post('/{emergencia}/consumos', 'consumo');
+        Route::post('/{emergencia}/cargos-recepcion', 'cargosRecepcion')->whereUuid('emergencia');
         Route::post('/{emergencia}/equipos/preguardar', 'preguardarEquipo');
         Route::post('/{emergencia}/equipos/horario', 'horarioEquipo');
         Route::post('/{emergencia}/equipos/quitar', 'quitarEquipo');

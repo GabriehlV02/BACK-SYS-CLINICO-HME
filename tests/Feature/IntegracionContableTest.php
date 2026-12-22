@@ -133,7 +133,13 @@ class IntegracionContableTest extends TestCase
             $t->uuid('id')->primary();
             $t->string('nombre_razon_social');
         });
+        $schema->create('ventas_clinicas_solicitudes', function (Blueprint $t): void {
+            $t->uuid('venta_id');
+            $t->json('pagos');
+            $t->decimal('cambio', 12, 2);
+        });
         $schema->create('carritos_venta', function (Blueprint $t): void {
+            $t->decimal('descuento', 12, 2)->default(0);
             $t->uuid('id')->primary();
             $t->unsignedBigInteger('caja_id')->nullable();
             $t->uuid('cliente_id');
@@ -160,6 +166,10 @@ class IntegracionContableTest extends TestCase
             ['id' => $venta, 'cliente_id' => $cliente, 'codigo' => 'VTA-1', 'estado' => 'COMPLETADA', 'total' => 24, 'observaciones' => 'Origen: farmacia', 'cobrada_en' => '2026-10-30 12:00:00'],
             ['id' => (string) Str::uuid(), 'cliente_id' => $cliente, 'codigo' => 'VTA-2', 'estado' => 'COMPLETADA', 'total' => 50, 'observaciones' => null, 'cobrada_en' => '2026-10-30 12:00:00'],
         ]);
+        $db->table('ventas_clinicas_solicitudes')->insert([
+            'venta_id' => $venta, 'cambio' => 6,
+            'pagos' => json_encode([['metodo' => 'Efectivo', 'monto' => 20], ['metodo' => 'QR', 'monto' => 7], ['metodo' => 'Tarjeta', 'monto' => 3]]),
+        ]);
         $db->table('carrito_venta_detalles')->insert(['id' => (string) Str::uuid(), 'carrito_venta_id' => $venta, 'codigo_item' => 'P-1', 'nombre_item' => 'Producto', 'cantidad' => 2, 'total' => 24]);
         $ruta = '/api/v1/farmacia/reportes/ventas?fecha_desde=2026-10-30&fecha_hasta=2026-10-30';
         $this->getJson($ruta)->assertUnauthorized();
@@ -171,7 +181,7 @@ class IntegracionContableTest extends TestCase
         $db->table('rol_sistema')->insert(['rol_id' => $ids['rol'], 'sistema_id' => $sistema]);
         $db->table('permisos')->insert(['id' => $permiso, 'sistema_id' => $sistema, 'codigo' => 'VENTAS_VER', 'activo' => true]);
         $db->table('permiso_rol')->insert(['rol_id' => $ids['rol'], 'permiso_id' => $permiso]);
-        $this->withToken($token)->getJson($ruta)->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.codigo', 'VTA-1')->assertJsonPath('data.0.detalles.0.nombre_item', 'Producto');
+        $this->withToken($token)->getJson($ruta)->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.codigo', 'VTA-1')->assertJsonPath('data.0.cobros', ['efectivo' => 1400, 'qr' => 700, 'otros' => 300])->assertJsonPath('data.0.detalles.0.nombre_item', 'Producto');
         $this->withToken($token)->getJson('/api/v1/farmacia/reportes/ventas?fecha_desde=2026-10-31&fecha_hasta=2026-10-31')->assertOk()->assertJsonCount(0, 'data');
     }
 
