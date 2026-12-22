@@ -36,6 +36,8 @@ class CorreccionesEmergenciasTest extends TestCase
         $usuario = new GenericUser(['id' => '11111111-1111-4111-8111-111111111111', 'nombres' => 'QA', 'apellidos' => 'Emergencias']);
         $this->mock(AccesoCompartido::class, function ($mock) use ($usuario): void {
             $mock->shouldReceive('verificar')->andReturn($usuario);
+            $mock->shouldReceive('esAdministrador')->with($usuario->id)->andReturnFalse();
+            $mock->shouldReceive('permisos')->with($usuario->id)->andReturnUsing(fn (): array => $this->permisos);
             $mock->shouldReceive('roles')->andReturnUsing(fn () => DB::table('roles_qa as r'));
             $mock->shouldReceive('exigir')->andReturnUsing(function (string $id, string $permiso): void {
                 abort_unless(in_array($permiso, $this->permisos, true), 403);
