@@ -144,6 +144,12 @@ class InternacionesCompartidasController extends Controller
     {
         $datos = $request->validate([
             'revision' => ['required', 'integer', 'min:1'],
+            'dietaRegistrada' => ['sometimes', 'required', 'array:nombre,tipo,consistencia,restricciones,entregada'],
+            'dietaRegistrada.entregada' => ['sometimes', 'boolean'],
+            'dietaRegistrada.nombre' => ['required_with:dietaRegistrada', 'string', 'max:250'],
+            'dietaRegistrada.tipo' => ['required_with:dietaRegistrada', 'string', 'max:250'],
+            'dietaRegistrada.consistencia' => ['required_with:dietaRegistrada', 'string', 'max:250'],
+            'dietaRegistrada.restricciones' => ['nullable', 'string', 'max:3000'],
             'antecedentes' => ['sometimes', 'array:vivienda,serviciosBasicos,alimentacion,habitos,hipertension,diabetes,tuberculosis,chagas,cardiopatia,asma,epoc,enfermedadRenal,otroPatologico,quirurgicos,alergicos,familiares', 'size:16'],
             'antecedentes.*' => ['nullable', 'string', 'max:5000'],
             'estado' => ['sometimes', Rule::in(['confirmada', 'alta'])],
@@ -151,6 +157,12 @@ class InternacionesCompartidasController extends Controller
             'tipoSala' => ['sometimes', 'string', 'max:100'], 'fechaIngreso' => ['sometimes', 'string', 'max:40'],
         ]);
 
+        if (isset($datos['dietaRegistrada'])) {
+            $acceso = app(AccesoCompartido::class);
+            $id = $request->user()->id;
+            abort_unless($acceso->esAdministrador($id) || in_array('COCINA_GESTIONAR', $acceso->permisos($id), true), 403, 'No tienes permiso para registrar dietas.');
+            abort_if(count($datos) !== 2, 422, 'Registra la dieta por separado.');
+        }
         if (isset($datos['antecedentes'])) {
             abort_unless($this->puedeEditarAntecedentes(), 403);
             $datos['antecedentes'] = array_map(fn ($valor) => $valor ?? '', $datos['antecedentes']);
@@ -161,6 +173,21 @@ class InternacionesCompartidasController extends Controller
                 abort_if($registro->revision !== $datos['revision'], 409, 'La internación cambió en otra PC. Actualiza el listado.');
                 $anterior = json_decode($registro->datos, true);
                 abort_if($anterior['estado'] === 'alta', 422, 'La internación ya tiene el alta registrada.');
+                if (isset($datos['dietaRegistrada'])) {
+                    abort_unless($anterior['estado'] === 'confirmada', 422, 'La internación debe estar confirmada.');
+                    $entregada = (bool) ($datos['dietaRegistrada']['entregada'] ?? false);
+                    unset($datos['dietaRegistrada']['entregada']);
+                    $historial = $anterior['historialDietas'] ?? [];
+                    if (!$historial && isset($anterior['dietaRegistrada'])) {
+                        $historial[] = [...$anterior['dietaRegistrada'], 'fecha' => null, 'entregada' => false];
+                    }
+                    $historial[] = [
+                        ...$datos['dietaRegistrada'],
+                        'fecha' => now()->toIso8601String(),
+                        'entregada' => $entregada,
+                    ];
+                    $datos['historialDietas'] = $historial;
+                }
                 $nuevo = [...$anterior, ...$datos];
                 if ($nuevo['estado'] === 'confirmada') {
                     abort_if(empty($nuevo['sala']) || empty($nuevo['cama']), 422, 'Selecciona la sala y cama.');
