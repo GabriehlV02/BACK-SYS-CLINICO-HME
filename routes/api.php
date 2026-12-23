@@ -32,6 +32,7 @@ use App\Flows\Usuarios\Http\AuditoriaVentasController;
 use App\Flows\Usuarios\Http\RolesController;
 use App\Flows\Usuarios\Http\UsuariosController;
 use App\Http\Controllers\ActivosEmergenciasController;
+use App\Http\Controllers\AlmacenInternoController;
 use App\Http\Controllers\AtencionConsultaController;
 use App\Http\Controllers\CitasController;
 use App\Http\Controllers\ConfiguracionSignosVitalesController;
@@ -80,6 +81,10 @@ Route::post('/recuperar-contrasena', SolicitarRecuperacionContrasenaController::
 Route::post('/restablecer-contrasena', RestablecerContrasenaController::class)->middleware('throttle:restablecer-contrasena');
 
 Route::middleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class])->group(function (): void {
+    Route::get('/v1/almacen-interno/opciones', [AlmacenInternoController::class, 'opciones']);
+    Route::get('/v1/almacen-interno/items', [AlmacenInternoController::class, 'index']);
+    Route::post('/v1/almacen-interno/items', [AlmacenInternoController::class, 'store']);
+    Route::put('/v1/almacen-interno/items/{item}', [AlmacenInternoController::class, 'update'])->whereNumber('item');
     Route::get('/v1/farmacia/descargos/historicos', [FarmaciaDescargosController::class, 'index']);
     Route::post('/v1/farmacia/descargos/historicos', [FarmaciaDescargosController::class, 'store']);
     Route::get('/v1/farmacia/reportes/descargos', [FarmaciaDescargosController::class, 'reporte']);
