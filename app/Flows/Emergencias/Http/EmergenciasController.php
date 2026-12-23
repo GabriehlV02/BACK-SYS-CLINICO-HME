@@ -6,6 +6,7 @@ use App\Flows\Autenticacion\AccesoCompartido;
 use App\Flows\Emergencias\CobrosEmergencia;
 use App\Flows\Emergencias\ProcedimientosInventario;
 use App\Flows\Farmacia\CatalogoCompartido;
+use App\Flows\Pacientes\EstaturaPaciente;
 use App\Flows\Pacientes\Models\Paciente;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
@@ -18,6 +19,8 @@ use Illuminate\Validation\ValidationException;
 
 class EmergenciasController
 {
+    public function __construct(private EstaturaPaciente $estaturas) {}
+
     private const CUBICULOS = ['1', '2', '3', '4', '5', '6', '7', '8'];
 
     public function index(): JsonResponse
@@ -653,10 +656,12 @@ class EmergenciasController
             'items.*.precio' => ['required', 'numeric', 'min:0'],
         ]);
         $catalogoActual = collect($catalogo->obtener())->keyBy('id');
+
         return $this->actualizar($emergencia, function (array $ingreso) use ($datos, $catalogoActual, $request): array {
             $lote = $datos['id'];
             if (isset($ingreso['cargosRecepcion'][$lote])) {
                 abort_unless($ingreso['cargosRecepcion'][$lote] == $datos['items'], 409, 'El lote ya se registró con otros datos.');
+
                 return $ingreso;
             }
             foreach ($datos['items'] as $fila) {
@@ -669,6 +674,7 @@ class EmergenciasController
                     'fin' => null, 'loteRecepcion' => $lote, 'usuarioId' => $request->user()->id];
             }
             $ingreso['cargosRecepcion'][$lote] = $datos['items'];
+
             return $ingreso;
         });
     }
@@ -904,12 +910,24 @@ class EmergenciasController
             $mediciones[] = ['id' => $id, ...$definicion, 'valor' => $valor];
         }
 
-        return $this->actualizar($emergencia, function (array $ingreso) use ($datos, $valores, $mediciones): array {
+        return $this->actualizar($emergencia, function (array $ingreso) use ($datos, $valores, $mediciones, $cuenta): array {
             $fecha = Carbon::createFromFormat(
                 'Y-m-d H:i',
                 ($datos['fecha'] ?? now()->format('Y-m-d')).' '.($datos['hora'] ?? now()->format('H:i')),
             );
             $ingreso['signos'] ??= [];
+            if ($cuenta->paciente_id) {
+                DB::table('pacientes')->where('id', $cuenta->paciente_id)->lockForUpdate()->first();
+            }
+            $identidad = $ingreso['identidad'] ?? json_decode($cuenta->identidad_provisional ?? 'null', true);
+            $estatura = $this->estaturas->buscar($cuenta->paciente_id, $identidad['nacimiento'] ?? null, $ingreso['signos'], $fecha->toIso8601String());
+            if ($estatura) {
+                foreach ($mediciones as $medicion) {
+                    if ($this->estaturas->esEstatura($medicion['id'], $medicion['nombre'])) {
+                        throw ValidationException::withMessages(['valores' => 'La estatura ya está registrada para el rango de 18 a 60 años. Se reutiliza la medición existente.']);
+                    }
+                }
+            }
             $ingreso['signos'][] = [
                 'id' => (string) Str::uuid(),
                 'fecha' => $fecha->toIso8601String(),
@@ -1218,6 +1236,7 @@ class EmergenciasController
             'revision' => crc32($emergencia->datos_ingreso ?? ''),
             'identidad' => $identidad,
             'signos' => $signos,
+            'estaturaReutilizable' => $this->estaturas->buscar($emergencia->paciente_id ?? null, $identidad['nacimiento'] ?? null, $signos),
             'consumos' => $ingreso['consumos'] ?? [],
             'equiposPendientes' => $ingreso['equiposPendientes'] ?? [],
             'evaluaciones' => $ingreso['evaluaciones'] ?? [],

@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Flows\Autenticacion\AccesoCompartido;
 use App\Http\Middleware\RegistrarAuditoriaAccion;
+use Carbon\Carbon;
 use Illuminate\Auth\GenericUser;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -12,6 +13,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
+use PHPUnit\Framework\Attributes\TestWith;
 use Tests\TestCase;
 
 class CorreccionesEmergenciasTest extends TestCase
@@ -63,6 +65,73 @@ class CorreccionesEmergenciasTest extends TestCase
     private function cierre(): array
     {
         return ['condicionEgreso' => 'vivo', 'causaEgreso' => 'hospitalaria'];
+    }
+
+    #[TestWith([17, false])]
+    #[TestWith([18, true])]
+    #[TestWith([60, true])]
+    #[TestWith([61, false])]
+    public function test_estatura_se_registra_una_sola_vez_solo_entre_18_y_60_anios(int $edad, bool $reutiliza): void
+    {
+        $this->travelTo(Carbon::parse('2026-12-23 16:00:00', 'UTC'));
+        $nacimiento = now()->subYears($edad)->format('Y-m-d');
+        $id = $this->postJson('/api/emergencias', ['cubiculo' => '1', 'identidad' => ['nacimiento' => $nacimiento]])->assertCreated()->json('id');
+        $primera = $this->postJson("/api/emergencias/$id/signos", ['valores' => ['estatura' => '170'], 'fecha' => '2026-12-23', 'hora' => '08:00'])->assertOk();
+        $primera->assertJsonPath('estaturaReutilizable.valor', $reutiliza ? '170' : null);
+        $segunda = $this->postJson("/api/emergencias/$id/signos", ['valores' => ['estatura' => '180'], 'fecha' => '2026-12-23', 'hora' => '08:01']);
+        if ($reutiliza) {
+            $segunda->assertUnprocessable()->assertJsonValidationErrors('valores');
+        } else {
+            $segunda->assertOk()->assertJsonCount(2, 'signos');
+        }
+        $this->postJson("/api/emergencias/$id/signos", ['valores' => ['temperatura' => '36.5'], 'fecha' => '2026-12-23', 'hora' => '08:02'])
+            ->assertOk()->assertJsonPath('signos.0.valores.estatura', '170')
+            ->assertJsonMissingPath('signos.'.($reutiliza ? 1 : 2).'.valores.estatura');
+    }
+
+    public function test_no_reutiliza_la_estatura_de_la_minoridad_y_conserva_el_historial(): void
+    {
+        $this->travelTo(Carbon::parse('2026-12-23 16:00:00', 'UTC'));
+        $id = $this->postJson('/api/emergencias', ['cubiculo' => '1', 'identidad' => ['nacimiento' => '2008-12-23']])->assertCreated()->json('id');
+        $this->postJson("/api/emergencias/$id/signos", ['valores' => ['estatura' => '160'], 'fecha' => '2026-12-22', 'hora' => '08:00'])
+            ->assertOk()->assertJsonPath('estaturaReutilizable', null);
+        $this->postJson("/api/emergencias/$id/signos", ['valores' => ['estatura' => '170'], 'fecha' => '2026-12-23', 'hora' => '08:00'])
+            ->assertOk()->assertJsonPath('estaturaReutilizable.valor', '170')
+            ->assertJsonPath('signos.0.valores.estatura', '160')->assertJsonPath('signos.1.valores.estatura', '170');
+    }
+
+    public function test_sin_nacimiento_no_se_bloquean_mediciones_de_estatura(): void
+    {
+        $id = $this->abrir()['id'];
+        $this->postJson("/api/emergencias/$id/signos", ['valores' => ['estatura' => '170']])->assertOk()->assertJsonPath('estaturaReutilizable', null);
+        $this->postJson("/api/emergencias/$id/signos", ['valores' => ['estatura' => '171']])->assertOk()->assertJsonCount(2, 'signos');
+    }
+
+    public function test_no_se_duplica_la_estatura_adulta_al_registrar_una_toma_con_fecha_anterior(): void
+    {
+        $this->travelTo(Carbon::parse('2026-12-23 16:00:00', 'UTC'));
+        $id = $this->postJson('/api/emergencias', ['cubiculo' => '1', 'identidad' => ['nacimiento' => '1990-01-01']])->assertCreated()->json('id');
+        $this->postJson("/api/emergencias/$id/signos", ['valores' => ['estatura' => '170'], 'fecha' => '2026-12-23', 'hora' => '08:00'])->assertOk();
+        $this->postJson("/api/emergencias/$id/signos", ['valores' => ['estatura' => '171'], 'fecha' => '2026-12-22', 'hora' => '08:00'])
+            ->assertUnprocessable()->assertJsonValidationErrors('valores');
+    }
+
+    public function test_reutiliza_estatura_de_otra_emergencia_del_paciente_sin_mezclar_pacientes(): void
+    {
+        $this->travelTo(Carbon::parse('2026-12-23 16:00:00', 'UTC'));
+        $paciente = (string) Str::uuid();
+        DB::table('pacientes')->insert(['id' => $paciente, 'nombres' => 'Paciente', 'apellido_paterno' => 'Prueba', 'apellido_materno' => 'QA',
+            'ci' => 'ADULTO-QA', 'fecha_nacimiento' => '1990-01-01', 'genero' => 'Masculino']);
+        $primera = $this->abrir('1', 'ADULTO-QA')['id'];
+        $this->postJson("/api/emergencias/$primera/signos", ['valores' => ['estatura' => '175'], 'fecha' => '2026-12-23', 'hora' => '08:00'])
+            ->assertOk()->assertJsonPath('estaturaReutilizable.valor', '175');
+        $this->postJson("/api/emergencias/$primera/cierre", $this->cierre())->assertOk();
+        $segunda = $this->abrir('2', 'ADULTO-QA')['id'];
+        $this->postJson("/api/emergencias/$segunda/signos", ['valores' => ['estatura' => '180']])->assertUnprocessable();
+        $this->postJson("/api/emergencias/$segunda/signos", ['valores' => ['temperatura' => '36.5']])
+            ->assertOk()->assertJsonPath('estaturaReutilizable.valor', '175')->assertJsonMissingPath('signos.0.valores.estatura');
+        $ajena = $this->postJson('/api/emergencias', ['cubiculo' => '3', 'identidad' => ['nacimiento' => '1990-01-01']])->assertCreated()->json('id');
+        $this->postJson("/api/emergencias/$ajena/signos", ['valores' => ['estatura' => '165']])->assertOk()->assertJsonPath('estaturaReutilizable.valor', '165');
     }
 
     public function test_una_sesion_sin_permisos_no_puede_abrir_cerrar_cobrar_ni_trasladar(): void
