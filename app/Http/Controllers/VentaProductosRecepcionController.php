@@ -351,6 +351,9 @@ class VentaProductosRecepcionController extends Controller
                 if (! $item) {
                     throw ValidationException::withMessages(['detalles' => 'Uno de los productos o insumos no está activo.']);
                 }
+                if ($item->precio_1 === null) {
+                    throw ValidationException::withMessages(['detalles' => 'Registra el precio de venta de '.$item->nombre_comercial.' antes de venderlo.']);
+                }
                 if ($esPreventa && isset($linea['lote_id'])) {
                     $loteDisponible = $db->table('existencias_lote as e')->join('lotes_items as l', 'l.id', '=', 'e.lote_id')
                         ->where('e.almacen_id', $almacen->id)->where('l.item_id', $item->id)->where('l.id', $linea['lote_id'])->where('e.cantidad', '>', 0)
@@ -478,6 +481,7 @@ class VentaProductosRecepcionController extends Controller
         $texto = strtoupper(Str::ascii(implode(' ', [$servicio->tipo_servicio ?? '', $servicio->categoria ?? '', $servicio->nombre])));
 
         return match (true) {
+            in_array(strtoupper(Str::ascii(trim($servicio->tipo_servicio ?? ''))), ['LABORATORIO', 'LABORATORIOS'], true) => 'LABORATORIO',
             str_contains($texto, 'ECOCARDIO') => 'ECOCARDIOGRAMA',
             str_contains($texto, 'TOMOGRAF') => 'TOMOGRAFIA',
             str_contains($texto, 'ECOGRAF') => 'ECOGRAFIA',
