@@ -38,20 +38,27 @@ class EditarMedicamento
     {
         $componentes = $db->table('medicamento_componentes')->where('item_id', $registro->id)->orderBy('posicion')
             ->get(['familia_id as familia', 'componente', 'concentracion as valor', 'unidad_concentracion as unidad'])->map(fn (object $c): array => (array) $c)->all();
+        $existencias = $db->table('existencias_lote as e')->join('lotes_items as l', 'l.id', '=', 'e.lote_id')
+            ->join('almacenes_inventario as a', 'a.id', '=', 'e.almacen_id')->join('sucursales_inventario as s', 's.id', '=', 'a.sucursal_id')
+            ->where('l.item_id', $registro->id)->orderBy('e.id')
+            ->get(['e.id', 'e.cantidad', 'a.id as almacen', 'a.nombre as almacenNombre', 's.nombre as sucursal', 'l.numero as lote', 'l.vencimiento'])
+            ->map(fn (object $e): array => (array) $e)->all();
 
         return ['id' => (int) $registro->id, 'nombre' => $registro->nombre_comercial, 'generico' => $registro->generico,
             'laboratorio' => $registro->marca, 'barras' => $registro->codigo_barras, 'descripcion' => $registro->descripcion,
             'presentacion' => $registro->unidad_id, 'componentes' => $componentes,
-            'venta1' => $registro->precio_1, 'venta2' => $registro->precio_2,
-            'version' => hash('sha256', json_encode([(array) $registro, $componentes], JSON_THROW_ON_ERROR))];
+            'venta1' => $registro->precio_1, 'venta2' => $registro->precio_2, 'existencias' => $existencias,
+            'version' => hash('sha256', json_encode([(array) $registro, $componentes, $existencias], JSON_THROW_ON_ERROR))];
     }
 
     /** @param array<string, mixed> $datos @param list<int>|null $permitidos @return array<string, mixed> */
-    public function guardar(Connection $db, int $item, array $datos, ?array $permitidos): array
+    public function guardar(Connection $db, int $item, array $datos, ?array $permitidos, string $usuario): array
     {
         try {
-            return $db->transaction(function () use ($db, $item, $datos, $permitidos): array {
+            return $db->transaction(function () use ($db, $item, $datos, $permitidos, $usuario): array {
                 $actual = $this->registro($db, $item, $permitidos, true);
+                $existencias = $db->table('existencias_lote')->whereIn('lote_id', $db->table('lotes_items')->where('item_id', $item)->select('id'))
+                    ->orderBy('id')->lockForUpdate()->get()->keyBy('id');
                 $datos['barras'] = CamposOpcionalesMedicamento::barras($datos['barras'] ?? null);
                 $activo = fn (string $tabla) => Rule::exists('usuarios.'.$tabla, 'id')->where('activo', true);
                 $d = Validator::make($datos, [
@@ -65,8 +72,26 @@ class EditarMedicamento
                     'componentes.*.unidad' => 'required|string|max:40',
                     'venta1' => 'nullable|numeric|decimal:0,2|min:0|max:99999999', 'venta2' => 'nullable|numeric|decimal:0,2|min:0|max:99999999',
                     'version' => 'required|string|size:64', 'lotes' => 'prohibited', 'cantidad' => 'prohibited', 'almacen' => 'prohibited',
+                    'existencias' => 'sometimes|array|list|max:200',
+                    'existencias.*' => 'required|array:id,cantidad,almacen,almacenNombre,sucursal,lote,vencimiento',
+                    'existencias.*.id' => 'required|integer|min:1|distinct',
+                    'existencias.*.cantidad' => 'required|numeric|decimal:0,3|min:0|max:99999999',
                 ])->validate();
-                abort_unless(hash_equals($this->presentar($db, $actual)['version'], $d['version']), 409, 'El ítem cambió en otra sesión. Cierra y vuelve a abrir la edición.');
+                abort_unless(hash_equals($this->presentar($db, $actual)['version'], $d['version']), 409, 'El ítem o sus existencias cambiaron en otra sesión. Cierra y vuelve a abrir la edición.');
+                foreach ($d['existencias'] ?? [] as $cambio) {
+                    $existencia = $existencias->get($cambio['id']);
+                    abort_unless($existencia && ($permitidos === null || in_array((int) $existencia->almacen_id, $permitidos, true)), 403, 'No tienes acceso a estas existencias.');
+                    $anterior = (int) round((float) $existencia->cantidad * 1000);
+                    $nueva = (int) round((float) $cambio['cantidad'] * 1000);
+                    if ($anterior === $nueva) {
+                        continue;
+                    }
+                    abort_unless($db->table('almacenes_inventario as a')->join('sucursales_inventario as s', 's.id', '=', 'a.sucursal_id')
+                        ->where('a.id', $existencia->almacen_id)->where('a.activo', true)->where('s.activo', true)->exists(), 422, 'El almacén debe estar activo para ajustar cantidades.');
+                    $db->table('ajustes_existencias_farmacia')->insert(['existencia_id' => $existencia->id, 'usuario_id' => $usuario,
+                        'cantidad_anterior' => $existencia->cantidad, 'cantidad_nueva' => $cambio['cantidad'], 'created_at' => now(), 'updated_at' => now()]);
+                    $db->table('existencias_lote')->where('id', $existencia->id)->update(['cantidad' => $cambio['cantidad'], 'updated_at' => now()]);
+                }
                 $generico = Str::squish($d['generico']);
                 $claveGenerico = Str::upper(Str::ascii($generico));
                 $db->table('productos_base')->insertOrIgnore(['clave' => $claveGenerico, 'nombre' => $generico, 'tipo_id' => $actual->tipo_id,

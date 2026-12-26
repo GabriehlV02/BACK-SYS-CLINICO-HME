@@ -11,6 +11,7 @@ use App\Http\Middleware\VerificarSesionCompartida;
 use Illuminate\Auth\GenericUser;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use PHPUnit\Framework\Attributes\TestWith;
 use RuntimeException;
 use Symfony\Component\HttpKernel\Exception\HttpException;
 use Tests\TestCase;
@@ -49,6 +50,7 @@ class ImportarInventarioFarmaciaTest extends TestCase
         }
         (require database_path('migrations/2026_12_19_110238_permitir_precios_pendientes_en_inventario_compartido.php'))->up();
         (require database_path('migrations/2026_12_19_112957_permitir_lotes_sin_identificacion_en_inventario_compartido.php'))->up();
+        (require database_path('migrations/2026_12_22_082231_crear_ajustes_existencias_farmacia.php'))->up();
         $db->table('usuarios_sistema')->insert(['id' => self::USUARIO, 'usuario' => 'farmacia', 'estado' => 'ACTIVO', 'tipo_usuario' => 'EMPRESA']);
         $db->table('sucursales_inventario')->insert(['id' => 1, 'nombre' => 'HOSPITAL', 'activo' => true]);
         $db->table('almacenes_inventario')->insert(['id' => 1, 'sucursal_id' => 1, 'nombre' => 'FARMACIA', 'activo' => true, 'tipos_item' => '["Productos"]']);
@@ -390,6 +392,95 @@ class ImportarInventarioFarmaciaTest extends TestCase
         $this->getJson($ruta)->assertForbidden();
         $this->putJson($ruta, $datos)->assertForbidden();
         $this->assertDatabaseHas('existencias_lote', ['cantidad' => 30], 'usuarios');
+    }
+
+    public function test_ajusta_cantidades_hacia_arriba_hacia_abajo_y_a_cero_con_historial(): void
+    {
+        $this->prepararRegistro();
+        $this->postJson('/api/v1/farmacia/medicamentos', $this->datosRegistro())->assertCreated();
+        $db = DB::connection('usuarios');
+        $ruta = '/api/v1/farmacia/medicamentos/'.$db->table('items_inventario')->value('id');
+        $anterior = 30;
+        foreach (['45', '12.125', '0'] as $cantidad) {
+            $datos = $this->getJson($ruta)->assertOk()->json('data');
+            $datos['existencias'][0]['cantidad'] = $cantidad;
+            $this->putJson($ruta, $datos)->assertOk();
+            $this->assertDatabaseHas('existencias_lote', ['id' => $datos['existencias'][0]['id'], 'cantidad' => $cantidad], 'usuarios');
+            $this->assertDatabaseHas('ajustes_existencias_farmacia', ['usuario_id' => self::USUARIO, 'cantidad_anterior' => $anterior, 'cantidad_nueva' => $cantidad], 'usuarios');
+            $anterior = $cantidad;
+        }
+        $this->assertDatabaseCount('ajustes_existencias_farmacia', 3, 'usuarios');
+        $this->assertDatabaseCount('ingresos_stock', 1, 'usuarios');
+        $this->putJson($ruta, $datos)->assertConflict();
+        $this->assertDatabaseCount('ajustes_existencias_farmacia', 3, 'usuarios');
+    }
+
+    #[TestWith(['-1'])]
+    #[TestWith(['0.0001'])]
+    #[TestWith(['100000000'])]
+    #[TestWith(['abc'])]
+    #[TestWith([null])]
+    public function test_rechaza_cantidades_invalidas_sin_modificar_el_stock(mixed $cantidad): void
+    {
+        $this->prepararRegistro();
+        $this->postJson('/api/v1/farmacia/medicamentos', $this->datosRegistro())->assertCreated();
+        $ruta = '/api/v1/farmacia/medicamentos/'.DB::connection('usuarios')->table('items_inventario')->value('id');
+        $datos = $this->getJson($ruta)->assertOk()->json('data');
+        $datos['existencias'][0]['cantidad'] = $cantidad;
+        $this->putJson($ruta, $datos)->assertUnprocessable()->assertJsonValidationErrors('existencias.0.cantidad');
+        $this->assertDatabaseHas('existencias_lote', ['cantidad' => 30], 'usuarios');
+        $this->assertDatabaseCount('ajustes_existencias_farmacia', 0, 'usuarios');
+    }
+
+    public function test_no_sobrescribe_una_venta_ocurrida_despues_de_abrir_el_formulario(): void
+    {
+        $this->prepararRegistro();
+        $this->postJson('/api/v1/farmacia/medicamentos', $this->datosRegistro())->assertCreated();
+        $db = DB::connection('usuarios');
+        $ruta = '/api/v1/farmacia/medicamentos/'.$db->table('items_inventario')->value('id');
+        $datos = $this->getJson($ruta)->assertOk()->json('data');
+        $db->table('existencias_lote')->decrement('cantidad');
+        $datos['existencias'][0]['cantidad'] = 40;
+        $this->putJson($ruta, $datos)->assertConflict();
+        $this->assertDatabaseHas('existencias_lote', ['cantidad' => 29], 'usuarios');
+        $this->assertDatabaseCount('ajustes_existencias_farmacia', 0, 'usuarios');
+    }
+
+    public function test_rechaza_existencias_de_otro_item_y_revierte_todos_los_cambios(): void
+    {
+        $this->prepararRegistro();
+        $registro = $this->datosRegistro();
+        $this->postJson('/api/v1/farmacia/medicamentos', $registro)->assertCreated();
+        $db = DB::connection('usuarios');
+        $item = $db->table('items_inventario')->value('id');
+        $registro['laboratorio'] = 'OTRO LABORATORIO';
+        $registro['solicitud'] = (string) Str::uuid();
+        $this->postJson('/api/v1/farmacia/medicamentos', $registro)->assertCreated();
+        $datos = $this->getJson('/api/v1/farmacia/medicamentos/'.$item)->assertOk()->json('data');
+        $datos['existencias'][0]['cantidad'] = 40;
+        $datos['existencias'][] = ['id' => $db->table('existencias_lote')->max('id'), 'cantidad' => 100];
+        $this->putJson('/api/v1/farmacia/medicamentos/'.$item, $datos)->assertForbidden();
+        $this->assertSame(60.0, (float) $db->table('existencias_lote')->sum('cantidad'));
+        $this->assertDatabaseCount('ajustes_existencias_farmacia', 0, 'usuarios');
+    }
+
+    public function test_ajusta_solo_el_lote_elegido_y_no_registra_cambios_sin_diferencia(): void
+    {
+        $this->prepararRegistro();
+        $registro = $this->datosRegistro();
+        $registro['lotes'][] = ['almacen' => 1, 'cantidad' => 12, 'lote' => 'SEGUNDO'];
+        $this->postJson('/api/v1/farmacia/medicamentos', $registro)->assertCreated();
+        $db = DB::connection('usuarios');
+        $ruta = '/api/v1/farmacia/medicamentos/'.$db->table('items_inventario')->value('id');
+        $datos = $this->getJson($ruta)->assertOk()->json('data');
+        $this->putJson($ruta, $datos)->assertOk();
+        $this->assertDatabaseCount('ajustes_existencias_farmacia', 0, 'usuarios');
+        $datos = $this->getJson($ruta)->assertOk()->json('data');
+        $datos['existencias'][1]['cantidad'] = 8;
+        $this->putJson($ruta, $datos)->assertOk();
+        $this->assertDatabaseHas('existencias_lote', ['id' => $datos['existencias'][0]['id'], 'cantidad' => 30], 'usuarios');
+        $this->assertDatabaseHas('existencias_lote', ['id' => $datos['existencias'][1]['id'], 'cantidad' => 8], 'usuarios');
+        $this->assertDatabaseCount('ajustes_existencias_farmacia', 1, 'usuarios');
     }
 
     public function test_permite_registrar_y_editar_el_mismo_nombre_con_distintos_laboratorios(): void

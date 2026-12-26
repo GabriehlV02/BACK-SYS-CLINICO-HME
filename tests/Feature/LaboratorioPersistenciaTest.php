@@ -1,0 +1,206 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Flows\Autenticacion\AccesoCompartido;
+use App\Http\Middleware\RegistrarAuditoriaAccion;
+use App\Http\Middleware\VerificarSesionCompartida;
+use Illuminate\Auth\GenericUser;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+use Tests\TestCase;
+
+class LaboratorioPersistenciaTest extends TestCase
+{
+    private function preparar(bool $administrador = true, array $permisos = []): void
+    {
+        (require database_path('migrations/2026_12_23_145215_create_laboratorio_operacion_tables.php'))->up();
+        $this->withoutMiddleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class]);
+        $this->actingAs(new GenericUser(['id' => 'qa-operador', 'nombres' => 'Operador', 'apellidos' => 'QA']));
+        $this->mock(AccesoCompartido::class, function ($mock) use ($administrador, $permisos): void {
+            $mock->shouldReceive('esAdministrador')->andReturn($administrador);
+            $mock->shouldReceive('permisos')->andReturn($permisos);
+        });
+        $this->travelTo(now()->setDate(2026, 12, 23)->setTime(16, 0));
+    }
+
+    private function catalogo(): array
+    {
+        return ['revision' => 0, 'categorias' => [], 'tipos' => [['id' => 'bio', 'codigo' => 'BIO', 'nombre' => 'Bioquímica QA', 'categoriaId' => '', 'tipoMuestra' => 'Sangre', 'descripcion' => '', 'activo' => true, 'mostrarNotas' => true,
+            'parametros' => [['id' => 'glucosa', 'nombre' => 'Glucosa', 'tipo' => 'numero', 'unidad' => 'mg/dL', 'referencia' => 'Menor a 140'],
+                ['id' => 'mitad', 'nombre' => 'Mitad', 'tipo' => 'numero', 'unidad' => 'mg/dL', 'referencia' => '', 'formula' => ['expresion' => 'A/2', 'decimales' => 2, 'fuentes' => [['variable' => 'A', 'estudioId' => 'bio', 'parametroId' => 'glucosa', 'unidad' => 'mg/dL']]]]]]]];
+    }
+
+    private function orden(): array
+    {
+        $this->putJson('/api/v1/laboratorio/catalogo', $this->catalogo())->assertOk();
+
+        return $this->postJson('/api/v1/laboratorio/solicitudes', ['id' => (string) Str::uuid(), 'paciente' => 'Paciente QA', 'ci' => 'QA-001', 'consultaId' => 'consulta-qa', 'medico' => 'Médico QA', 'origen' => 'ambulatorio', 'estudios' => [['id' => 'bio', 'nombre' => 'Nombre del navegador']]])->assertCreated()->json('data');
+    }
+
+    private function muestra(array $orden): array
+    {
+        return $this->postJson('/api/v1/laboratorio/solicitudes/'.$orden['id'].'/muestra', ['revision' => $orden['revision'], 'tomadaEn' => '2026-12-22T14:00:00Z', 'observaciones' => '', 'muestras' => [['estudioId' => 'bio', 'tipoMuestra' => 'Sangre']], 'registradoPor' => 'Usuario falsificado'])->assertOk()->json('data');
+    }
+
+    private function resultados(array $orden, bool $finalizar = false): array
+    {
+        return ['revision' => $orden['revision'], 'fechaResultado' => '2026-12-22', 'observacion' => 'Resultado QA', 'finalizar' => $finalizar,
+            'estudios' => [['id' => 'bio', 'notas' => 'Nota QA', 'metodologia' => 'Método QA', 'resultados' => array_map(fn (array $r): array => ['id' => $r['id'], 'valor' => $r['parametroId'] === 'glucosa' ? '100' : '99999'], $orden['estudios'][0]['resultados'])]]];
+    }
+
+    public function test_otra_pc_consulta_la_orden_y_el_servidor_calcula_y_conserva_fecha_y_responsable(): void
+    {
+        $this->preparar();
+        $orden = $this->orden();
+        $this->getJson('/api/v1/laboratorio/solicitudes?ci=QA-001')->assertOk()->assertJsonPath('data.0.estudios.0.nombre', 'Bioquímica QA');
+        $orden = $this->muestra($orden);
+        $this->assertSame('Operador QA', $orden['tomaMuestra']['registradoPor']);
+        $resultado = $this->putJson('/api/v1/laboratorio/solicitudes/'.$orden['id'].'/resultados', $this->resultados($orden, true))->assertOk()->assertJsonPath('data.fechaResultado', '2026-12-22')->assertJsonPath('data.estado', 'completado')->assertJsonPath('data.estudios.0.resultados.1.valor', '50.00')->json('data');
+        $this->getJson('/api/v1/laboratorio/solicitudes/'.$orden['id'])->assertOk()->assertJsonPath('data.registradoPor', 'Operador QA')->assertJsonPath('data.estudios.0.notas', 'Nota QA')->assertJsonPath('data.tomaMuestra.tomadaEn', '2026-12-22T14:00:00.000000Z');
+        $this->assertDatabaseHas('laboratorio_solicitudes', ['id' => $orden['id'], 'estado' => 'completado', 'revision' => 3]);
+        $this->putJson('/api/v1/laboratorio/solicitudes/'.$orden['id'].'/resultados', $this->resultados($resultado))->assertUnprocessable();
+    }
+
+    public function test_rechaza_resultados_sin_muestra_y_versiones_anteriores_sin_modificar_la_orden(): void
+    {
+        $this->preparar();
+        $orden = $this->orden();
+        $ruta = '/api/v1/laboratorio/solicitudes/'.$orden['id'];
+        $this->putJson($ruta.'/resultados', $this->resultados($orden))->assertUnprocessable()->assertJsonPath('errors.laboratorio.0', 'Registra primero la toma de muestra antes de cargar resultados.');
+        $muestra = $this->muestra($orden);
+        $this->putJson($ruta.'/resultados', $this->resultados($orden))->assertConflict();
+        $this->assertDatabaseHas('laboratorio_solicitudes', ['id' => $orden['id'], 'revision' => 2]);
+        $invalido = $this->resultados($muestra);
+        $invalido['fechaResultado'] = '2026-12-21';
+        $this->putJson($ruta.'/resultados', $invalido)->assertUnprocessable();
+        $invalido['fechaResultado'] = '2026-12-24';
+        $this->putJson($ruta.'/resultados', $invalido)->assertUnprocessable();
+        $invalido = $this->resultados($muestra);
+        $invalido['estudios'][0]['resultados'][0]['id'] = 'ajeno';
+        $this->putJson($ruta.'/resultados', $invalido)->assertUnprocessable();
+        $this->getJson($ruta)->assertJsonPath('data.estudios.0.resultados.0.valor', '');
+    }
+
+    public function test_catalogo_conflictos_formulas_ciclicas_y_copia_historica(): void
+    {
+        $this->preparar();
+        $orden = $this->orden();
+        $this->putJson('/api/v1/laboratorio/catalogo', $this->catalogo())->assertConflict();
+        $d = $this->catalogo();
+        $d['revision'] = 1;
+        $d['tipos'][0]['nombre'] = 'Nombre nuevo';
+        $this->putJson('/api/v1/laboratorio/catalogo', $d)->assertOk();
+        $this->getJson('/api/v1/laboratorio/solicitudes/'.$orden['id'])->assertJsonPath('data.estudios.0.nombre', 'Bioquímica QA');
+        $d['revision'] = 2;
+        $d['tipos'][0]['parametros'][1]['formula']['fuentes'][0]['parametroId'] = 'mitad';
+        $this->putJson('/api/v1/laboratorio/catalogo', $d)->assertUnprocessable();
+        $this->getJson('/api/v1/laboratorio/catalogo')->assertJsonPath('data.revision', 2);
+    }
+
+    public function test_permiso_de_consulta_no_permite_tomar_muestras_configurar_o_importar(): void
+    {
+        $this->preparar(false, ['LABORATORIO_VER']);
+        $this->getJson('/api/v1/laboratorio/catalogo')->assertOk();
+        $this->getJson('/api/v1/laboratorio/solicitudes')->assertOk();
+        $this->putJson('/api/v1/laboratorio/catalogo', $this->catalogo())->assertForbidden();
+        $this->postJson('/api/v1/laboratorio/solicitudes/'.Str::uuid().'/muestra', [])->assertForbidden();
+        $this->postJson('/api/v1/laboratorio/importacion', [])->assertForbidden();
+        $this->assertDatabaseCount('laboratorio_solicitudes', 0);
+    }
+
+    public function test_importa_historicos_una_vez_y_no_sobrescribe_una_orden_diferente(): void
+    {
+        $this->preparar();
+        $orden = $this->orden();
+        DB::table('laboratorio_solicitudes')->delete();
+        unset($orden['revision']);
+        $orden['estado'] = 'completado';
+        $orden['finalizadoEn'] = '2026-12-22T16:00:00Z';
+        $d = ['catalogo' => $this->catalogo(), 'solicitudes' => [$orden]];
+        $this->postJson('/api/v1/laboratorio/importacion', $d)->assertOk()->assertJsonPath('data.solicitudes', 1);
+        $this->postJson('/api/v1/laboratorio/importacion', $d)->assertOk()->assertJsonPath('data.solicitudes', 0);
+        $d['solicitudes'][0]['paciente'] = 'No sobrescribir';
+        $this->postJson('/api/v1/laboratorio/importacion', $d)->assertConflict();
+        $this->getJson('/api/v1/laboratorio/solicitudes/'.$orden['id'])->assertJsonPath('data.paciente', 'Paciente QA')->assertJsonMissingPath('data.tomaMuestra');
+        $this->assertDatabaseCount('laboratorio_solicitudes', 1);
+    }
+
+    public function test_muestra_futura_y_tipos_incompletos_no_se_guardan(): void
+    {
+        $this->preparar();
+        $orden = $this->orden();
+        $d = ['revision' => 1, 'tomadaEn' => '2026-12-24T12:00:00Z', 'observaciones' => '', 'muestras' => [['estudioId' => 'bio', 'tipoMuestra' => 'Sangre']]];
+        $ruta = '/api/v1/laboratorio/solicitudes/'.$orden['id'].'/muestra';
+        $this->postJson($ruta, $d)->assertUnprocessable();
+        $d['tomadaEn'] = '2026-12-22T12:00:00Z';
+        $d['muestras'][0]['estudioId'] = 'ajeno';
+        $this->postJson($ruta, $d)->assertUnprocessable();
+        $this->getJson('/api/v1/laboratorio/solicitudes/'.$orden['id'])->assertJsonMissingPath('data.tomaMuestra')->assertJsonPath('data.revision', 1);
+    }
+
+    public function test_equipos_asociaciones_stock_y_consumos_son_persistentes_sin_duplicar_registros(): void
+    {
+        $this->preparar();
+        $orden = $this->orden();
+        $equipo = ['id' => (string) Str::uuid(), 'nombre' => 'Analizador QA', 'codigo' => 'QA-001'];
+        $insumo = ['id' => (string) Str::uuid(), 'nombre' => 'Reactivo QA', 'unidad' => 'ml'];
+        $d = ['revision' => 0, 'equipos' => [$equipo], 'insumos' => [$insumo], 'asociaciones' => [['equipoId' => $equipo['id'], 'insumoId' => $insumo['id']]]];
+        $this->putJson('/api/v1/laboratorio/almacen', $d)->assertOk();
+        $this->putJson('/api/v1/laboratorio/almacen', $d)->assertConflict();
+        $this->getJson('/api/v1/laboratorio/almacen')->assertJsonPath('data.equipos.0.nombre', 'Analizador QA')->assertJsonCount(1, 'data.asociaciones');
+        $stock = ['id' => (string) Str::uuid(), 'items' => [['id' => $insumo['id'], 'nombre' => $insumo['nombre'], 'unidad' => 'ml', 'codigo' => 'QA-002', 'cantidad' => 2]]];
+        $this->postJson('/api/v1/laboratorio/stock', $stock)->assertCreated();
+        $this->postJson('/api/v1/laboratorio/stock', $stock)->assertCreated();
+        $this->getJson('/api/v1/laboratorio/almacen')->assertJsonCount(1, 'data.solicitudesStock');
+        $uso = ['revision' => 1, 'id' => (string) Str::uuid(), 'equipoId' => $equipo['id'], 'insumoId' => $insumo['id'], 'cantidad' => 1.5];
+        $ruta = '/api/v1/laboratorio/solicitudes/'.$orden['id'].'/recursos';
+        $this->postJson($ruta, $uso)->assertOk()->assertJsonPath('data.recursos.0.insumo.nombre', 'Reactivo QA')->assertJsonPath('data.recursos.0.registradoPor', 'Operador QA');
+        $this->postJson($ruta, $uso)->assertOk()->assertJsonCount(1, 'data.recursos');
+        $uso['id'] = (string) Str::uuid();
+        $this->postJson($ruta, $uso)->assertConflict();
+        $this->assertDatabaseHas('laboratorio_solicitudes', ['id' => $orden['id'], 'revision' => 2]);
+    }
+
+    public function test_guardar_borrador_con_formula_incompleta_no_finaliza_y_una_division_por_cero_se_rechaza(): void
+    {
+        $this->preparar();
+        $orden = $this->muestra($this->orden());
+        $d = $this->resultados($orden);
+        $d['estudios'][0]['resultados'][0]['valor'] = '';
+        $ruta = '/api/v1/laboratorio/solicitudes/'.$orden['id'].'/resultados';
+        $orden = $this->putJson($ruta, $d)->assertOk()->assertJsonPath('data.estudios.0.resultados.1.valor', '')->json('data');
+        $d['revision'] = $orden['revision'];
+        $d['finalizar'] = true;
+        $this->putJson($ruta, $d)->assertUnprocessable();
+        $this->assertDatabaseHas('laboratorio_solicitudes', ['id' => $orden['id'], 'estado' => 'en_proceso']);
+        $catalogo = $this->catalogo();
+        $catalogo['revision'] = 1;
+        $catalogo['tipos'][0]['parametros'][1]['formula']['expresion'] = 'A/(A-1)';
+        $this->putJson('/api/v1/laboratorio/catalogo', $catalogo)->assertOk();
+        $nueva = $this->postJson('/api/v1/laboratorio/solicitudes', ['id' => (string) Str::uuid(), 'paciente' => 'Paciente QA', 'ci' => 'QA-001', 'consultaId' => 'division-qa', 'medico' => 'Médico QA', 'origen' => 'ambulatorio', 'estudios' => [['id' => 'bio', 'nombre' => 'Bioquímica QA']]])->assertCreated()->json('data');
+        $nueva = $this->muestra($nueva);
+        $final = $this->resultados($nueva, true);
+        $final['estudios'][0]['resultados'][0]['valor'] = '1';
+        $this->putJson('/api/v1/laboratorio/solicitudes/'.$nueva['id'].'/resultados', $final)->assertUnprocessable();
+        $this->assertDatabaseHas('laboratorio_solicitudes', ['id' => $nueva['id'], 'revision' => 2, 'estado' => 'en_proceso']);
+    }
+
+    public function test_reintentar_crear_la_misma_orden_no_duplica_los_estudios(): void
+    {
+        $this->preparar();
+        $orden = $this->orden();
+        $datos = collect($orden)->only(['id', 'paciente', 'ci', 'consultaId', 'medico', 'origen'])->all();
+        $datos['estudios'] = [['id' => 'bio', 'nombre' => 'Bioquímica QA']];
+        $this->postJson('/api/v1/laboratorio/solicitudes', $datos)->assertCreated()->assertJsonPath('data.id', $orden['id']);
+        $datos['id'] = (string) Str::uuid();
+        $this->postJson('/api/v1/laboratorio/solicitudes', $datos)->assertCreated()->assertJsonPath('data.id', $orden['id']);
+        $this->assertDatabaseCount('laboratorio_solicitudes', 1);
+    }
+
+    public function test_sin_sesion_no_puede_leer_datos_de_laboratorio(): void
+    {
+        $this->getJson('/api/v1/laboratorio/solicitudes')->assertUnauthorized();
+        $this->putJson('/api/v1/laboratorio/catalogo', [])->assertUnauthorized();
+    }
+}

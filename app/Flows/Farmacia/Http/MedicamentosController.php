@@ -78,6 +78,6 @@ class MedicamentosController
     {
         $db = $this->conexion($request, $acceso);
 
-        return response()->json(['data' => $editor->guardar($db, $item, $request->all(), $acceso->almacenesPermitidos())])->header('Cache-Control', 'private, no-store');
+        return response()->json(['data' => $editor->guardar($db, $item, $request->all(), $acceso->almacenesPermitidos(), (string) $request->user()->id)])->header('Cache-Control', 'private, no-store');
     }
 }

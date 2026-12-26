@@ -3,6 +3,7 @@
 namespace App\Flows\Emergencias\Http;
 
 use App\Flows\Autenticacion\AccesoCompartido;
+use App\Flows\Laboratorio\OperacionLaboratorio;
 use App\Http\Controllers\Controller;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -38,13 +39,30 @@ class SolicitudesEstudiosEmergenciaController extends Controller
         return response()->json($pagina)->header('Cache-Control', 'no-store');
     }
 
-    public function recibir(Request $request, string $solicitud, AccesoCompartido $acceso): JsonResponse
+    public function recibir(Request $request, string $solicitud, AccesoCompartido $acceso, OperacionLaboratorio $laboratorio): JsonResponse
     {
         $referencia = DB::table('solicitudes_estudios_emergencia')->where('id', $solicitud)->first() ?? abort(404);
         $this->autorizar($request, $referencia->area, $acceso, true);
-        DB::transaction(function () use ($request, $referencia): void {
+        DB::transaction(function () use ($request, $referencia, $laboratorio): void {
             $emergencia = DB::table('emergencias')->where('id', $referencia->emergencia_id)->lockForUpdate()->first() ?? abort(404);
             $fila = DB::table('solicitudes_estudios_emergencia')->where('id', $referencia->id)->lockForUpdate()->first() ?? abort(404);
+            if ($fila->area === 'laboratorio' && ! DB::table('laboratorio_solicitudes')->where('id', $fila->id)->exists()) {
+                $atencion = DB::table('atenciones')->where('id', $emergencia->atencion_id)->first();
+                $paciente = $atencion->paciente_id ? DB::table('pacientes')->where('id', $atencion->paciente_id)->first() : null;
+                $ingreso = json_decode($emergencia->datos_ingreso ?? '{}', true) ?: [];
+                $identidad = $ingreso['identidad'] ?? json_decode($emergencia->identidad_provisional ?? '{}', true) ?: [];
+                $nombre = trim(($paciente->nombres ?? '').' '.($paciente->apellido_paterno ?? '').' '.($paciente->apellido_materno ?? '')) ?: (trim(($identidad['nombres'] ?? '').' '.($identidad['apellidos'] ?? '')) ?: 'Paciente sin identificar');
+                $catalogo = $laboratorio->catalogo();
+                $estudios = [];
+                foreach (json_decode($fila->estudios, true) as $indice => $estudio) {
+                    $tipo = collect($catalogo['tipos'])->first(fn (array $t): bool => $t['id'] === ($estudio['id'] ?? '') || mb_strtolower($t['nombre']) === mb_strtolower($estudio['nombre'] ?? ''));
+                    $estudios[] = ['id' => $tipo['id'] ?? ($estudio['id'] ?? $fila->id.'-'.$indice), 'nombre' => $tipo['nombre'] ?? ($estudio['nombre'] ?? $fila->titulo)];
+                }
+                $laboratorio->crear(['id' => $fila->id, 'pacienteId' => $atencion->paciente_id, 'paciente' => $nombre,
+                    'ci' => $paciente->ci ?? ($identidad['documento'] ?? '') ?: 'SIN-DOCUMENTO:'.$emergencia->id,
+                    'medico' => $fila->solicitante, 'consultaId' => 'emergencia-'.$emergencia->id, 'origen' => 'ambulatorio',
+                    'estudios' => $estudios ?: [['id' => $fila->id, 'nombre' => $fila->titulo]], 'indicaciones' => $fila->indicaciones ?? ''], $fila->solicitante);
+            }
             if ($fila->estado === 'recibida') {
                 return;
             }
