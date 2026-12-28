@@ -139,6 +139,48 @@ class LaboratorioPersistenciaTest extends TestCase
         $this->getJson('/api/v1/laboratorio/solicitudes/'.$orden['id'])->assertJsonMissingPath('data.tomaMuestra')->assertJsonPath('data.revision', 1);
     }
 
+    public function test_importa_estudios_antiguos_con_campos_del_catalogo_sin_perder_resultados(): void
+    {
+        $this->preparar();
+        $orden = $this->orden();
+        DB::table('laboratorio_solicitudes')->delete();
+        unset($orden['revision']);
+        $orden['estudios'][0]['notas'] = 'Nota histórica';
+        $orden['estudios'][0]['metodologia'] = 'Método original';
+        $orden['estudios'][0]['resultados'][0]['valor'] = '123';
+        $original = $orden['estudios'][0];
+        $orden['estudios'][0] += ['codigo' => 'BIO', 'tipo' => 'servicio', 'unidad' => '', 'precio' => 50, 'categoria' => 'Laboratorio', 'grupo' => 'Bioquímica', 'tipoServicio' => 'LABORATORIOS'];
+        $orden['estudios'][] = [...$orden['estudios'][0], 'id' => 'otro-estudio', 'nombre' => 'Otro examen', 'inventarioId' => 'servicio-2', 'categoriaId' => 'bio', 'descripcion' => 'Catálogo anterior', 'activo' => true, 'parametros' => [['id' => 'duplicado-del-catalogo']]];
+        $datos = ['catalogo' => $this->catalogo(), 'solicitudes' => [$orden]];
+        $this->postJson('/api/v1/laboratorio/importacion', $datos)->assertOk()->assertJsonPath('data.solicitudes', 1);
+        $guardada = $this->getJson('/api/v1/laboratorio/solicitudes/'.$orden['id'])->assertOk()->json('data');
+        $this->assertSame($original, $guardada['estudios'][0]);
+        $this->assertSame('Otro examen', $guardada['estudios'][1]['nombre']);
+        $this->assertArrayNotHasKey('precio', $guardada['estudios'][1]);
+        $this->assertArrayNotHasKey('parametros', $guardada['estudios'][1]);
+        $this->postJson('/api/v1/laboratorio/importacion', $datos)->assertOk()->assertJsonPath('data.solicitudes', 0);
+        $datos['solicitudes'][0]['estudios'][0]['resultados'][0]['valor'] = '999';
+        $this->postJson('/api/v1/laboratorio/importacion', $datos)->assertConflict();
+        $this->getJson('/api/v1/laboratorio/solicitudes/'.$orden['id'])->assertJsonPath('data.estudios.0.resultados.0.valor', '123');
+    }
+
+    public function test_la_importacion_rechaza_estudios_invalidos_y_campos_desconocidos_en_espanol(): void
+    {
+        $this->preparar();
+        $orden = $this->orden();
+        DB::table('laboratorio_solicitudes')->delete();
+        unset($orden['revision']);
+        foreach (['texto-en-lugar-de-estudio', [...$orden['estudios'][0], 'campoDesconocido' => 'No aceptar']] as $invalido) {
+            $copia = $orden;
+            $copia['id'] = (string) Str::uuid();
+            $copia['estudios'][0] = $invalido;
+            $this->postJson('/api/v1/laboratorio/importacion', ['catalogo' => $this->catalogo(), 'solicitudes' => [$orden, $copia]])
+                ->assertUnprocessable()->assertJsonValidationErrors('estudios.0')
+                ->assertJsonFragment(['estudios.0' => ['Un estudio tiene un formato incompatible o campos no reconocidos. No se importaron los registros.']]);
+            $this->assertDatabaseCount('laboratorio_solicitudes', 0);
+        }
+    }
+
     public function test_equipos_asociaciones_stock_y_consumos_son_persistentes_sin_duplicar_registros(): void
     {
         $this->preparar();

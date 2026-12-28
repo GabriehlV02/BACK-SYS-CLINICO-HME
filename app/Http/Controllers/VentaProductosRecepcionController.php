@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Flows\Atenciones\PrescripcionesConsulta;
 use App\Flows\Atenciones\SincronizarOrdenVenta;
 use App\Flows\Autenticacion\AccesoCompartido;
 use Illuminate\Database\Connection;
@@ -114,7 +115,7 @@ class VentaProductosRecepcionController extends Controller
         ])->header('Cache-Control', 'private, no-store');
     }
 
-    public function historial(Request $request, string $cliente, AccesoCompartido $acceso): JsonResponse
+    public function historial(Request $request, string $cliente, AccesoCompartido $acceso, PrescripcionesConsulta $prescripciones): JsonResponse
     {
         $this->autorizar($request, $acceso);
         $db = $acceso->conexion();
@@ -131,7 +132,9 @@ class VentaProductosRecepcionController extends Controller
         $detalles = $db->table('carrito_venta_detalles')->whereIn('carrito_venta_id', $ventas->pluck('id'))
             ->orderBy('created_at')->orderBy('id')->get(['carrito_venta_id', 'nombre_item', 'cantidad', 'precio_unitario', 'total'])->groupBy('carrito_venta_id');
 
-        return response()->json(['data' => $ventas->map(function ($venta) use ($detalles): array {
+        $pacienteId = $db->table('clientes')->where('id', $cliente)->first()?->paciente_id ?? null;
+
+        return response()->json(['prescripciones' => $pacienteId ? $prescripciones->historial($pacienteId, $db) : [], 'data' => $ventas->map(function ($venta) use ($detalles): array {
             $pagos = $venta->pagos ? json_decode($venta->pagos, true, 512, JSON_THROW_ON_ERROR) : null;
 
             return [
@@ -219,6 +222,7 @@ class VentaProductosRecepcionController extends Controller
             'detalles.*.item_id' => ['required_without:detalles.*.servicio_id', 'integer', 'distinct'],
             'detalles.*.servicio_id' => ['required_without:detalles.*.item_id', 'integer', 'distinct'],
             'detalles.*.cita_id' => ['sometimes', 'integer', 'min:1', 'distinct'],
+            'detalles.*.prescripcion_id' => ['sometimes', 'string', 'size:64', 'distinct'],
             'detalles.*.lote_id' => ['nullable', 'integer', 'min:1'],
             'detalles.*.cantidad' => ['required', 'integer', 'min:1', 'max:100000'],
             'detalles.*.precio_unitario' => ['required', 'numeric', 'min:0', 'decimal:0,2'],
@@ -256,7 +260,7 @@ class VentaProductosRecepcionController extends Controller
             $datos['cliente_id'] = 'f02bce78-9354-4dce-b8cf-23974c16ee34';
         }
         $huella = hash('sha256', json_encode($datos, JSON_THROW_ON_ERROR));
-        $venta = $db->transaction(function () use ($db, $datos, $usuarioId, $admin, $huella, $aCuenta, $esPreventa) {
+        $venta = DB::transaction(fn () => $db->transaction(function () use ($db, $datos, $usuarioId, $admin, $huella, $aCuenta, $esPreventa) {
             $db->table('usuarios_sistema')->where('id', $usuarioId)->lockForUpdate()->first();
             $existente = $esPreventa ? null : $db->table('ventas_clinicas_solicitudes')->where('solicitud_id', $datos['solicitud_id'])->first();
             if ($existente) {
@@ -319,6 +323,12 @@ class VentaProductosRecepcionController extends Controller
                 ->get(['i.id', 'i.nombre_comercial', 'i.precio_1', 't.tipo_base'])->keyBy('id');
             $subtotal = 0;
             foreach ($lineas as $linea) {
+                if (isset($linea['prescripcion_id'])) {
+                    abort_if($esPreventa || $aCuenta || isset($linea['cita_id']), 422, 'Las prescripciones se cobran directamente, sin preventa ni venta a cuenta.');
+                    $pacientePrescripcion = $db->table('clientes')->where('id', $datos['cliente_id'])->value('paciente_id');
+                    app(PrescripcionesConsulta::class)->verificarCobro($linea, $pacientePrescripcion ?? '');
+                    abort_if($db->table('cobros_prescripciones_consulta')->where('prescripcion_id', $linea['prescripcion_id'])->exists(), 409, 'Esta prescripción ya fue cobrada. Actualiza el historial.');
+                }
                 if (isset($linea['servicio_id'])) {
                     $servicio = $servicios->get($linea['servicio_id']);
                     $esConsulta = $servicio && str_contains(strtoupper(Str::ascii($servicio->tipo_servicio)), 'CONSULTA');
@@ -412,6 +422,10 @@ class VentaProductosRecepcionController extends Controller
                 ]);
             }
             foreach ($lineas as $linea) {
+                if (isset($linea['prescripcion_id'])) {
+                    $insertada = $db->table('cobros_prescripciones_consulta')->insertOrIgnore(['prescripcion_id' => $linea['prescripcion_id'], 'venta_id' => $ventaId, 'created_at' => $ahora, 'updated_at' => $ahora]);
+                    abort_unless($insertada, 409, 'Esta prescripción ya fue cobrada. Actualiza el historial antes de continuar.');
+                }
                 if (isset($linea['servicio_id'])) {
                     $servicio = $servicios->get($linea['servicio_id']);
                     $detalleId = (string) Str::uuid();
@@ -461,7 +475,7 @@ class VentaProductosRecepcionController extends Controller
             }
 
             return $db->table('carritos_venta')->where('id', $ventaId)->first();
-        }, 3);
+        }, 3));
 
         $pendiente = false;
         if (! $esPreventa && collect($datos['detalles'])->contains(fn ($linea) => isset($linea['servicio_id']))) {

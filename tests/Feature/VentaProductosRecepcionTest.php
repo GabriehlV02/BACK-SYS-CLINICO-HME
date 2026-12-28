@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Flows\Atenciones\PrescripcionesConsulta;
 use App\Flows\Autenticacion\AccesoCompartido;
 use App\Http\Middleware\RegistrarAuditoriaAccion;
 use App\Http\Middleware\VerificarSesionCompartida;
@@ -41,6 +42,7 @@ class VentaProductosRecepcionTest extends TestCase
             'carritos_venta (id text primary key, codigo text, cliente_id text, usuario_sistema_id text, sucursal_id integer, caja_id integer, estado text, moneda text, subtotal numeric, descuento numeric, total numeric, observaciones text, cobrada_en text, created_at text, updated_at text)',
             'carrito_venta_detalles (id text primary key, carrito_venta_id text, codigo_item text, nombre_item text, tipo_item text, cantidad numeric, precio_unitario numeric, descuento numeric, total numeric, created_at text, updated_at text)',
             'ventas_clinicas_solicitudes (solicitud_id text primary key, usuario_id text, venta_id text, huella text, pagos text, cambio numeric, created_at text, updated_at text)',
+            'cobros_prescripciones_consulta (prescripcion_id text primary key, venta_id text, created_at text, updated_at text)',
             'preventas_clinicas (id text primary key, solicitud_id text unique, ultima_solicitud_id text unique, huella text, datos text, revision integer default 1, creado_por text, actualizado_por text, created_at text, updated_at text)',
             'ventas_clinicas_salidas (id integer primary key, venta_id text, lote_id integer, almacen_id integer, cantidad numeric, created_at text, updated_at text)',
             'cocina_cuentas (venta_id text primary key, usuario_id text, nombre_personal text, monto numeric, saldo numeric, created_at text, updated_at text)',
@@ -70,6 +72,33 @@ class VentaProductosRecepcionTest extends TestCase
     private function datos(int $cantidad = 2): array
     {
         return ['solicitud_id' => '22222222-2222-4222-8222-222222222222', 'cliente_id' => '11111111-1111-4111-8111-111111111111', 'caja_id' => 1, 'almacen_id' => 1, 'descuento' => 0, 'detalles' => [['item_id' => 1, 'cantidad' => $cantidad, 'precio_unitario' => 5]], 'pagos' => [['metodo' => 'Efectivo', 'monto' => $cantidad * 5]]];
+    }
+
+    public function test_cobra_la_cantidad_recetada_y_rechaza_otro_paciente_o_articulo(): void
+    {
+        $db = DB::connection();
+        $db->statement('ALTER TABLE clientes ADD COLUMN paciente_id text');
+        $db->statement('CREATE TABLE citas (id integer primary key, paciente_id text, doctor text)');
+        $db->table('citas')->insert(['id' => 1, 'paciente_id' => 'paciente-qa', 'doctor' => 'Medico QA']);
+        $db->table('clientes')->update(['paciente_id' => 'paciente-qa']);
+        (require database_path('migrations/2026_12_28_081537_create_prescripciones_consulta_tables.php'))->up();
+        app(PrescripcionesConsulta::class)->registrar($db->table('citas')->first(), ['documentos' => ['ordenes' => [['tipo' => 'Medicamento', 'detalle' => 'Producto', 'itemId' => 'item-1', 'cantidad' => 2]]]]);
+        $datos = $this->datos();
+        $datos['detalles'][0]['prescripcion_id'] = $db->table('prescripciones_consulta')->value('id');
+        $alterada = $datos;
+        $alterada['detalles'][0]['cantidad'] = 1;
+        $this->postJson('/api/v1/recepcion/ventas', $alterada)->assertUnprocessable();
+        $db->table('clientes')->update(['paciente_id' => 'otro-paciente']);
+        $this->postJson('/api/v1/recepcion/ventas', $datos)->assertUnprocessable();
+        $this->assertDatabaseCount('carritos_venta', 0);
+        $this->assertEquals(3, $db->table('existencias_lote')->value('cantidad'));
+        $db->table('clientes')->update(['paciente_id' => 'paciente-qa']);
+        $this->postJson('/api/v1/recepcion/ventas', $datos)->assertCreated();
+        $this->postJson('/api/v1/recepcion/ventas', $datos)->assertCreated();
+        $datos['solicitud_id'] = '33333333-3333-4333-8333-333333333333';
+        $this->postJson('/api/v1/recepcion/ventas', $datos)->assertConflict();
+        $this->assertDatabaseCount('carritos_venta', 1);
+        $this->assertEquals(1, $db->table('existencias_lote')->value('cantidad'));
     }
 
     public function test_rechaza_vender_un_producto_con_precio_pendiente_sin_descontar_stock(): void
@@ -602,24 +631,34 @@ class VentaProductosRecepcionTest extends TestCase
         $db = DB::connection();
         $db->statement('ALTER TABLE clientes ADD COLUMN paciente_id text');
         $db->statement('ALTER TABLE tipos_inventario ADD COLUMN nombre text');
-        $db->statement('CREATE TABLE pacientes (id text primary key)');
+        $db->statement('CREATE TABLE pacientes (id text primary key, nombres text, apellido_paterno text, apellido_materno text, ci text)');
         $db->statement('CREATE TABLE categorias_inventario (id integer primary key, nombre text)');
         $db->statement('CREATE TABLE servicios (id integer primary key, nombre text, precio_venta numeric, tipo_id integer, categoria_id integer, estado text)');
         $db->statement('CREATE TABLE ventas_clinicas_ordenes (id integer primary key autoincrement, venta_detalle_id text, unidad integer, paciente_id text, tipo text, cita_id integer unique, nombre text, procesada_en text, created_at text, updated_at text)');
         $db->statement('CREATE TABLE estudios (id text primary key, paciente_id text, codigo text unique, tipo text, nombre text, estado text, estado_detalle text, solicitado_por text, solicitado_en text, venta_detalle_id text, venta_detalle_unidad integer, created_at text, updated_at text, unique (venta_detalle_id, venta_detalle_unidad))');
         $db->statement('CREATE TABLE estudios_laboratorio (id text primary key, estudio_id text unique, created_at text, updated_at text)');
         $paciente = '33333333-3333-4333-8333-333333333333';
-        $db->table('pacientes')->insert(['id' => $paciente]);
+        $db->table('pacientes')->insert(['id' => $paciente, 'nombres' => 'Paciente QA', 'ci' => 'QA-001']);
+        $db->statement('CREATE TABLE citas (id integer primary key, paciente_id text, doctor text, profesional_id text)');
+        $db->table('citas')->insert(['id' => 1, 'paciente_id' => $paciente, 'doctor' => 'Medico QA']);
+        (require database_path('migrations/2026_12_28_081537_create_prescripciones_consulta_tables.php'))->up();
+        (require database_path('migrations/2026_12_23_145215_create_laboratorio_operacion_tables.php'))->up();
+        $db->table('laboratorio_configuracion')->where('id', 1)->update(['contenido' => json_encode(['categorias' => [], 'tipos' => [['id' => 'hemo-config', 'inventarioId' => 'servicio-2', 'nombre' => 'HEMO', 'categoriaId' => '', 'activo' => true, 'parametros' => [['id' => 'leucocitos', 'nombre' => 'Leucocitos', 'tipo' => 'numero', 'unidad' => 'cel/uL', 'referencia' => '4000-10000']]]]])]);
+        app(PrescripcionesConsulta::class)->registrar($db->table('citas')->first(), ['documentos' => ['ordenes' => [['tipo' => 'Laboratorio', 'detalle' => 'HEMO', 'estudios' => [['id' => 'hemo-config', 'nombre' => 'HEMO']]]]]]);
+        $prescripcionId = $db->table('prescripciones_consulta')->value('id');
+        $this->assertDatabaseCount('laboratorio_solicitudes', 0);
+        $this->assertDatabaseCount('estudios', 0);
         $db->table('clientes')->where('id', $this->datos()['cliente_id'])->update(['paciente_id' => $paciente]);
         $db->table('tipos_inventario')->insert(['id' => 2, 'nombre' => 'LABORATORIOS', 'tipo_base' => 'SERVICIO', 'activo' => true]);
         $db->table('servicios')->insert(['id' => 2, 'nombre' => 'HEMO', 'precio_venta' => 120, 'tipo_id' => 2, 'estado' => 'ACTIVO']);
         $db->table('cajas')->where('id', 1)->update(['tipos_item' => '["Productos","Servicios"]']);
         $datos = $this->datos();
-        $datos['detalles'] = [['servicio_id' => 2, 'cantidad' => 1, 'precio_unitario' => 120]];
+        $datos['detalles'] = [['servicio_id' => 2, 'cantidad' => 1, 'precio_unitario' => 120, 'prescripcion_id' => $prescripcionId]];
         unset($datos['caja_id'], $datos['almacen_id']);
         $datos['usar_asignacion_usuario'] = true;
         $datos['pagos'] = [['metodo' => 'Efectivo', 'monto' => 60], ['metodo' => 'QR', 'monto' => 60]];
         $this->getJson('/api/v1/recepcion/ventas/opciones')->assertOk()->assertJsonPath('asignacion_usuario.caja_id', 1)->assertJsonPath('asignacion_usuario.almacen_id', 1);
+        $this->getJson('/api/v1/recepcion/clientes/'.$datos['cliente_id'].'/ventas')->assertOk()->assertJsonPath('prescripciones.0.estado', 'No pagado');
         $precioAlterado = $datos;
         $precioAlterado['detalles'][0]['precio_unitario'] = 1;
         $precioAlterado['pagos'] = [['metodo' => 'Efectivo', 'monto' => 1]];
@@ -633,9 +672,19 @@ class VentaProductosRecepcionTest extends TestCase
         $this->assertDatabaseCount('estudios', 1);
         $this->assertDatabaseHas('estudios', ['paciente_id' => $paciente, 'tipo' => 'LABORATORIO', 'nombre' => 'HEMO']);
         $this->assertDatabaseCount('estudios_laboratorio', 1);
+        $this->assertDatabaseCount('laboratorio_solicitudes', 1);
+        $ordenLaboratorio = json_decode($db->table('laboratorio_solicitudes')->value('contenido'), true);
+        $this->assertSame('1', $ordenLaboratorio['consultaId']);
+        $this->assertSame('Leucocitos', $ordenLaboratorio['estudios'][0]['resultados'][0]['parametro']);
+        $this->getJson('/api/v1/recepcion/clientes/'.$datos['cliente_id'].'/ventas')->assertOk()->assertJsonPath('prescripciones.0.estado', 'Pagado');
+        $duplicado = $datos;
+        $duplicado['solicitud_id'] = '55555555-5555-4555-8555-555555555555';
+        $this->postJson('/api/v1/recepcion/ventas', $duplicado)->assertConflict();
+        $this->assertDatabaseCount('carritos_venta', 1);
         $db->table('ventas_clinicas_ordenes')->update(['procesada_en' => null]);
         $this->postJson('/api/v1/recepcion/ordenes/recuperar')->assertOk()->assertJsonPath('ventas_revisadas', 1)->assertJsonPath('pendientes', 0);
         $this->assertDatabaseCount('estudios', 1);
+        unset($datos['detalles'][0]['prescripcion_id']);
         $db->statement('DROP TABLE estudios_laboratorio');
         $datos['solicitud_id'] = '44444444-4444-4444-8444-444444444444';
         $this->postJson('/api/v1/recepcion/ventas', $datos)->assertCreated()->assertJsonPath('ordenes_pendientes', true);

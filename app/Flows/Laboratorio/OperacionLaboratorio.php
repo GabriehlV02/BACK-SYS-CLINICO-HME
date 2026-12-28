@@ -213,9 +213,14 @@ class OperacionLaboratorio
     public function importar(array $datos, string $responsable): array
     {
         $catalogo = $this->validarCatalogo($datos['catalogo'] ?? []);
-        $d = Validator::make($datos, ['solicitudes' => 'present|array|max:2000'])->validate();
+        $d = Validator::make($datos, ['solicitudes' => 'present|array|max:2000', 'solicitudes.*' => 'array'])->validate();
         $solicitudes = [];
         foreach ($d['solicitudes'] as $s) {
+            if (is_array($s['estudios'] ?? null)) {
+                $s['estudios'] = array_map(fn (mixed $estudio): mixed => is_array($estudio)
+                    ? collect($estudio)->except(['codigo', 'tipo', 'unidad', 'precio', 'categoria', 'grupo', 'tipoServicio', 'fechaVencimiento', 'modalidadCobro', 'inventarioId', 'categoriaId', 'descripcion', 'activo', 'parametros'])->all()
+                    : $estudio, $s['estudios']);
+            }
             $p = 'estudios.*.resultados.*';
             $v = Validator::make($s, [
                 'id' => 'required|uuid', 'pacienteId' => 'sometimes|nullable|uuid', 'profesionalId' => 'sometimes|nullable|uuid',
@@ -242,6 +247,9 @@ class OperacionLaboratorio
                 "$p.registradoEn" => 'sometimes|nullable|date', "$p.adjuntos" => 'sometimes|array|max:10', "$p.adjuntos.*" => 'array:id,nombre,tipo,contenido',
                 "$p.adjuntos.*.id" => 'required|string|max:100', "$p.adjuntos.*.nombre" => 'required|string|max:250', "$p.adjuntos.*.tipo" => 'required|string|max:100', "$p.adjuntos.*.contenido" => 'required|string|max:1000000',
                 ...$this->reglasCalculo($p),
+            ], [
+                'estudios.array' => 'La lista de estudios de la orden tiene un formato incompatible.',
+                'estudios.*.array' => 'Un estudio tiene un formato incompatible o campos no reconocidos. No se importaron los registros.',
             ])->validate();
             foreach (['medico', 'observacion'] as $campo) {
                 $v[$campo] ??= '';

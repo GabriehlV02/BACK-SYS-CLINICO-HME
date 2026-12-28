@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Flows\Atenciones\PrescripcionesConsulta;
 use App\Flows\Autenticacion\AccesoCompartido;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -79,10 +80,16 @@ class AtencionConsultaController extends Controller
         ])]);
     }
 
-    public function guardar(Request $request, int $cita, AccesoCompartido $acceso): JsonResponse
+    public function guardar(Request $request, int $cita, AccesoCompartido $acceso, PrescripcionesConsulta $prescripciones): JsonResponse
     {
         $this->autorizar($request, $cita, $acceso, true);
         $datos = $request->validate([
+            'solicitudLaboratorio' => ['sometimes', 'array:id,estudios'],
+            'solicitudLaboratorio.id' => ['required_with:solicitudLaboratorio', 'uuid'],
+            'solicitudLaboratorio.estudios' => ['required_with:solicitudLaboratorio', 'array', 'min:1', 'max:100'],
+            'solicitudLaboratorio.estudios.*' => ['array:id,nombre'],
+            'solicitudLaboratorio.estudios.*.id' => ['required', 'string', 'max:100', 'distinct'],
+            'solicitudLaboratorio.estudios.*.nombre' => ['required', 'string', 'max:180'],
             'version' => ['present', 'nullable', 'integer', 'min:1'],
             'finalizar' => ['required', 'boolean'],
             'contenido' => ['required', 'array:motivo,enfermedadActual,examenFisico,antecedentes,antecedentesEstructurados,notas,diagnosticos,revision,ordenes,documentos'],
@@ -118,7 +125,7 @@ class AtencionConsultaController extends Controller
             );
         }
         abort_if(strlen(json_encode($datos['contenido'], JSON_THROW_ON_ERROR)) > 1048576, 422, 'La atención excede el tamaño permitido.');
-        $registro = DB::transaction(function () use ($cita, $request, $datos) {
+        $registro = DB::transaction(function () use ($cita, $request, $datos, $prescripciones) {
             $citaActual = DB::table('citas')->where('id', $cita)->lockForUpdate()->first();
             abort_unless($citaActual, 404);
             abort_if($citaActual->estado === 'cancelada', 422, 'La cita está cancelada.');
@@ -130,6 +137,18 @@ class AtencionConsultaController extends Controller
                 $contenidoAnterior['documentos'] ?? [],
                 $datos['contenido']['documentos'] ?? [],
             );
+            if (isset($datos['solicitudLaboratorio'])) {
+                $ordenLaboratorio = [
+                    'tipo' => 'Laboratorio', 'detalle' => implode(" \u{00b7} ", array_column($datos['solicitudLaboratorio']['estudios'], 'nombre')),
+                    'estado' => 'No pagado', 'fecha' => now()->toISOString(),
+                    'estudios' => $datos['solicitudLaboratorio']['estudios'],
+                ];
+                $existente = collect($datos['contenido']['documentos']['ordenes'] ?? [])->contains(fn (array $orden): bool => ($orden['tipo'] ?? '') === 'Laboratorio' && ($orden['estudios'] ?? []) === $ordenLaboratorio['estudios']);
+                if (! $existente) {
+                    $datos['contenido']['documentos']['ordenes'][] = $ordenLaboratorio;
+                }
+            }
+            $prescripciones->registrar($citaActual, $datos['contenido']);
             if (! array_key_exists('antecedentesEstructurados', $datos['contenido']) && isset($contenidoAnterior['antecedentesEstructurados'])) {
                 $datos['contenido']['antecedentesEstructurados'] = $contenidoAnterior['antecedentesEstructurados'];
             }
