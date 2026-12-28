@@ -17,14 +17,18 @@ class InternacionesCompartidasController extends Controller
     private function puedeEditarAntecedentes(): bool
     {
         $id = request()->user()?->id;
-        if (!$id) return false;
+        if (! $id) {
+            return false;
+        }
         $acceso = app(AccesoCompartido::class);
+
         return $acceso->esAdministrador($id) || in_array('CONSULTAS_ATENDER', $acceso->permisos($id), true);
     }
 
     public function index(): JsonResponse
     {
         $mostrar = $this->puedeEditarAntecedentes();
+
         return response()->json(['data' => DB::table('internaciones_compartidas')->orderByDesc('created_at')->get()->map(fn (object $registro): array => $this->presentar($registro, $mostrar))])->header('Cache-Control', 'no-store');
     }
 
@@ -152,6 +156,13 @@ class InternacionesCompartidasController extends Controller
             'dietaRegistrada.restricciones' => ['nullable', 'string', 'max:3000'],
             'antecedentes' => ['sometimes', 'array:vivienda,serviciosBasicos,alimentacion,habitos,hipertension,diabetes,tuberculosis,chagas,cardiopatia,asma,epoc,enfermedadRenal,otroPatologico,quirurgicos,alergicos,familiares', 'size:16'],
             'antecedentes.*' => ['nullable', 'string', 'max:5000'],
+            'alergias' => ['sometimes', 'required', 'array:estado,registros'],
+            'alergias.estado' => ['required_with:alergias', Rule::in(['no_investigado', 'sin_alergias', 'con_alergias'])],
+            'alergias.registros' => ['present_with:alergias', 'array', 'max:30', Rule::when($request->input('alergias.estado') === 'con_alergias', ['min:1'], ['size:0'])],
+            'alergias.registros.*' => ['array:sustancia,reaccion,gravedad'],
+            'alergias.registros.*.sustancia' => ['required', 'string', 'max:200'],
+            'alergias.registros.*.reaccion' => ['required', 'string', 'max:500'],
+            'alergias.registros.*.gravedad' => ['required', Rule::in(['desconocida', 'leve', 'moderada', 'grave'])],
             'estado' => ['sometimes', Rule::in(['confirmada', 'alta'])],
             'sala' => ['sometimes', 'required', 'string', 'max:100'], 'cama' => ['sometimes', 'required', 'string', 'max:100'],
             'tipoSala' => ['sometimes', 'string', 'max:100'], 'fechaIngreso' => ['sometimes', 'string', 'max:40'],
@@ -167,18 +178,33 @@ class InternacionesCompartidasController extends Controller
             abort_unless($this->puedeEditarAntecedentes(), 403);
             $datos['antecedentes'] = array_map(fn ($valor) => $valor ?? '', $datos['antecedentes']);
         }
+        if (isset($datos['alergias'])) {
+            abort_unless($this->puedeEditarAntecedentes(), 403, 'Solo el personal médico autorizado puede registrar alergias.');
+            abort_if(count($datos) !== 2, 422, 'Registra las alergias por separado.');
+            $usuario = $request->user();
+            $datos['alergias']['registradaEn'] = now()->toIso8601String();
+            $datos['alergias']['registradaPor'] = trim(($usuario->nombres ?? $usuario->nombre ?? '').' '.($usuario->apellidos ?? '')) ?: 'Profesional';
+            $datos['alergias']['usuarioId'] = $usuario->id;
+        }
         try {
             return DB::transaction(function () use ($internacion, $datos): JsonResponse {
                 $registro = DB::table('internaciones_compartidas')->where('id', $internacion)->lockForUpdate()->first() ?? abort(404);
                 abort_if($registro->revision !== $datos['revision'], 409, 'La internación cambió en otra PC. Actualiza el listado.');
                 $anterior = json_decode($registro->datos, true);
                 abort_if($anterior['estado'] === 'alta', 422, 'La internación ya tiene el alta registrada.');
+                if (isset($datos['alergias'])) {
+                    $historial = $anterior['historialAlergias'] ?? [];
+                    if (isset($anterior['alergias'])) {
+                        $historial[] = $anterior['alergias'];
+                    }
+                    $datos['historialAlergias'] = $historial;
+                }
                 if (isset($datos['dietaRegistrada'])) {
                     abort_unless($anterior['estado'] === 'confirmada', 422, 'La internación debe estar confirmada.');
                     $entregada = (bool) ($datos['dietaRegistrada']['entregada'] ?? false);
                     unset($datos['dietaRegistrada']['entregada']);
                     $historial = $anterior['historialDietas'] ?? [];
-                    if (!$historial && isset($anterior['dietaRegistrada'])) {
+                    if (! $historial && isset($anterior['dietaRegistrada'])) {
                         $historial[] = [...$anterior['dietaRegistrada'], 'fecha' => null, 'entregada' => false];
                     }
                     $historial[] = [
@@ -213,12 +239,104 @@ class InternacionesCompartidasController extends Controller
         }
     }
 
+    public function registrarOrden(Request $request, string $internacion): JsonResponse
+    {
+        abort_unless($this->puedeEditarAntecedentes(), 403, 'Solo el personal médico autorizado puede registrar órdenes.');
+        $datos = $request->validate([
+            'revision' => ['required', 'integer', 'min:1'], 'id' => ['required', 'uuid'],
+            'tipo' => ['required', Rule::in(['medicamentos', 'laboratorio', 'imagenologia', 'dieta'])],
+            'detalle' => ['required', 'string', 'max:5000'],
+            'solicitudLaboratorioId' => ['sometimes', 'uuid'],
+        ]);
+
+        return $this->modificarOrdenes($request, $internacion, function (array $ordenes) use ($datos, $request): array {
+            foreach ($ordenes as $orden) {
+                if ($orden['id'] === $datos['id']) {
+                    abort_unless($orden['tipo'] === $datos['tipo'] && $orden['detalle'] === $datos['detalle'], 409, 'La orden ya existe con otros datos.');
+
+                    return $ordenes;
+                }
+            }
+            $cambio = $this->autorCambioOrden($request, true, 'Registro inicial de la orden.');
+            array_unshift($ordenes, [
+                'id' => $datos['id'], 'tipo' => $datos['tipo'], 'detalle' => $datos['detalle'],
+                'fecha' => now()->format('d/m/Y'), 'creadaEn' => now()->toIso8601String(), 'activa' => true,
+                'medico' => $cambio['medico'], 'historial' => [$cambio],
+                'solicitudLaboratorioId' => $datos['solicitudLaboratorioId'] ?? null,
+            ]);
+
+            return $ordenes;
+        });
+    }
+
+    public function estadoOrden(Request $request, string $internacion, string $orden): JsonResponse
+    {
+        abort_unless($this->puedeEditarAntecedentes(), 403, 'Solo el personal médico autorizado puede cambiar el estado de una orden.');
+        $datos = $request->validate([
+            'revision' => ['required', 'integer', 'min:1'], 'activa' => ['required', 'boolean'],
+            'motivo' => ['required', 'string', 'max:1000'],
+        ]);
+
+        return $this->modificarOrdenes($request, $internacion, function (array $ordenes) use ($datos, $request, $orden): array {
+            $indice = array_search($orden, array_column($ordenes, 'id'), true);
+            abort_if($indice === false, 404, 'La orden no pertenece a esta internación.');
+            $activa = (bool) $datos['activa'];
+            if ($ordenes[$indice]['activa'] !== $activa) {
+                $ordenes[$indice]['activa'] = $activa;
+                $ordenes[$indice]['historial'][] = $this->autorCambioOrden($request, $activa, $datos['motivo']);
+            }
+
+            return $ordenes;
+        });
+    }
+
+    private function autorCambioOrden(Request $request, bool $activa, string $motivo): array
+    {
+        $usuario = $request->user();
+
+        return [
+            'activa' => $activa, 'motivo' => $motivo, 'fecha' => now()->toIso8601String(),
+            'usuarioId' => $usuario->id,
+            'medico' => trim(($usuario->nombres ?? $usuario->nombre ?? '').' '.($usuario->apellidos ?? '')) ?: 'Profesional',
+        ];
+    }
+
+    private function modificarOrdenes(Request $request, string $internacion, \Closure $modificar): JsonResponse
+    {
+        return DB::transaction(function () use ($request, $internacion, $modificar): JsonResponse {
+            $registro = DB::table('internaciones_compartidas')->where('id', $internacion)->lockForUpdate()->first() ?? abort(404);
+            abort_if($registro->revision !== $request->integer('revision'), 409, 'La internación cambió en otra PC. Actualiza las órdenes antes de continuar.');
+            $datos = json_decode($registro->datos, true);
+            abort_unless($datos['estado'] === 'confirmada', 422, 'Solo se pueden modificar órdenes de una internación activa.');
+            $anteriores = $datos['ordenesMedicas'] ?? [];
+            $datos['ordenesMedicas'] = $modificar($anteriores);
+            if ($datos['ordenesMedicas'] !== $anteriores) {
+                DB::table('internaciones_compartidas')->where('id', $internacion)->update([
+                    'datos' => json_encode($datos), 'revision' => $registro->revision + 1, 'updated_at' => now(),
+                ]);
+            }
+
+            return response()->json(['data' => $this->presentar(DB::table('internaciones_compartidas')->where('id', $internacion)->first())]);
+        });
+    }
+
     private function presentar(object $registro, ?bool $mostrar = null): array
     {
         $datos = json_decode($registro->datos, true);
-        if (isset($datos['antecedentes']) && !($mostrar ?? $this->puedeEditarAntecedentes())) {
+        if (isset($datos['antecedentes']) && ! ($mostrar ?? $this->puedeEditarAntecedentes())) {
             unset($datos['antecedentes']);
         }
+        if (! ($mostrar ?? $this->puedeEditarAntecedentes())) {
+            $id = request()->user()?->id;
+            $enfermeria = $id && in_array('SIGNOS_VITALES_REGISTRAR', app(AccesoCompartido::class)->permisos($id), true);
+            if (! $enfermeria) {
+                unset($datos['alergias']);
+            } elseif (isset($datos['alergias'])) {
+                unset($datos['alergias']['usuarioId']);
+            }
+            unset($datos['historialAlergias']);
+        }
+
         return [...$datos, 'id' => $registro->id, 'revision' => $registro->revision, 'compartida' => true];
     }
 

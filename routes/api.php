@@ -51,6 +51,7 @@ use App\Http\Controllers\MovimientosPacienteController;
 use App\Http\Controllers\PacienteFichaController;
 use App\Http\Controllers\PacientePortalController;
 use App\Http\Controllers\ProfesionalesCompartidosController;
+use App\Http\Controllers\PublicacionesMuroController;
 use App\Http\Controllers\ReferenciasLaboratorioController;
 use App\Http\Controllers\ServiciosSignosVitalesController;
 use App\Http\Controllers\UnidadesMedidaSignosVitalesController;
@@ -72,6 +73,8 @@ Route::get('/integraciones/portal/pacientes/{paciente}/historial-atenciones', Hi
 Route::post('/biometria/reto', [HuellasController::class, 'reto'])->middleware('throttle:30,1');
 Route::post('/biometria/login', [HuellasController::class, 'login'])->middleware('throttle:login-compartido');
 Route::post('/login', IniciarSesionController::class)->middleware('throttle:login-compartido');
+Route::get('/public/muro', [PublicacionesMuroController::class, 'index'])->middleware('throttle:120,1');
+Route::get('/public/muro/{publicacion}/archivo', [PublicacionesMuroController::class, 'archivo'])->whereUuid('publicacion');
 Route::middleware(VerificarIntegracionContable::class)->prefix('integraciones/contable')->group(function (): void {
     Route::get('/pacientes', ListarPacientesController::class);
     Route::post('/pacientes', RegistrarPacienteController::class);
@@ -81,6 +84,10 @@ Route::post('/recuperar-contrasena', SolicitarRecuperacionContrasenaController::
 Route::post('/restablecer-contrasena', RestablecerContrasenaController::class)->middleware('throttle:restablecer-contrasena');
 
 Route::middleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class])->group(function (): void {
+    Route::get('/v1/muro', [PublicacionesMuroController::class, 'administrar']);
+    Route::post('/v1/muro', [PublicacionesMuroController::class, 'guardar']);
+    Route::post('/v1/muro/{publicacion}', [PublicacionesMuroController::class, 'guardar'])->whereUuid('publicacion');
+    Route::delete('/v1/muro/{publicacion}', [PublicacionesMuroController::class, 'eliminar'])->whereUuid('publicacion');
     Route::get('/v1/almacen-interno/opciones', [AlmacenInternoController::class, 'opciones']);
     Route::get('/v1/almacen-interno/items', [AlmacenInternoController::class, 'index']);
     Route::post('/v1/almacen-interno/items', [AlmacenInternoController::class, 'store']);
@@ -99,6 +106,8 @@ Route::middleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::c
     Route::put('/v1/enfermeria/almacenes-servicios/{servicio}', [InsumosEnfermeriaController::class, 'guardarAlmacenServicio']);
     Route::get('/v1/pacientes/{paciente}/movimientos', MovimientosPacienteController::class)->whereUuid('paciente');
     Route::get('/v1/enfermeria/insumos/stock', [InsumosEnfermeriaController::class, 'stock']);
+    Route::get('/v1/enfermeria/insumos/inventario-ideal', [InsumosEnfermeriaController::class, 'inventarioIdeal']);
+    Route::post('/v1/enfermeria/insumos/inventario-ideal', [InsumosEnfermeriaController::class, 'guardarInventarioIdeal']);
     Route::get('/v1/enfermeria/insumos/solicitudes', [InsumosEnfermeriaController::class, 'index']);
     Route::post('/v1/enfermeria/insumos/solicitudes', [InsumosEnfermeriaController::class, 'store']);
     Route::post('/v1/enfermeria/insumos/solicitudes/{solicitud}/dispensar', [InsumosEnfermeriaController::class, 'dispensar'])->whereUuid('solicitud');
@@ -213,6 +222,8 @@ Route::middleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::c
     Route::middleware(AutorizarEmergencias::class.':internacion')->group(function (): void {
         Route::get('/internaciones-compartidas', [InternacionesCompartidasController::class, 'index']);
         Route::patch('/internaciones-compartidas/{internacion}', [InternacionesCompartidasController::class, 'update'])->whereUuid('internacion');
+        Route::post('/internaciones-compartidas/{internacion}/ordenes', [InternacionesCompartidasController::class, 'registrarOrden'])->whereUuid('internacion');
+        Route::patch('/internaciones-compartidas/{internacion}/ordenes/{orden}', [InternacionesCompartidasController::class, 'estadoOrden'])->whereUuid(['internacion', 'orden']);
     });
 
     Route::prefix('orthanc')->controller(OrthancController::class)->group(function (): void {

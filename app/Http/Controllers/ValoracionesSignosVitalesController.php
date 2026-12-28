@@ -85,7 +85,7 @@ class ValoracionesSignosVitalesController extends Controller
         $historial = $this->historial($paciente);
         $instante = fn (array $toma) => Carbon::parse($toma['fecha'], config('app.timezone'));
         usort($historial, fn (array $a, array $b): int => $instante($b) <=> $instante($a));
-        $resumen = ['altura' => null, 'peso' => null, 'ultimaMedicion' => null];
+        $resumen = ['altura' => null, 'peso' => null, 'ultimaMedicion' => null, 'alergias' => $this->alergiasPerfil($paciente)];
         foreach ($historial as $toma) {
             $fecha = $instante($toma)->toIso8601String();
             $mediciones = array_values(array_filter($toma['mediciones'], fn (array $medicion): bool => isset($medicion['valor']) && is_numeric($medicion['valor'])));
@@ -109,6 +109,23 @@ class ValoracionesSignosVitalesController extends Controller
         }
 
         return response()->json($resumen)->header('Cache-Control', 'private, no-store');
+    }
+
+    private function alergiasPerfil(string $paciente): array
+    {
+        $registros = DB::table('internaciones_compartidas')->where('datos->pacienteId', $paciente)
+            ->get(['datos', 'updated_at'])->map(function (object $registro): ?array {
+                $datos = json_decode($registro->datos, true, 512, JSON_THROW_ON_ERROR);
+                $alergias = $datos['alergias'] ?? null;
+                if (! is_array($alergias)) {
+                    return null;
+                }
+
+                return ['estado' => $alergias['estado'], 'registros' => $alergias['registros'],
+                    'registradaEn' => $alergias['registradaEn'] ?? $registro->updated_at];
+            })->filter()->sortByDesc(fn (array $alergias): int => Carbon::parse($alergias['registradaEn'])->getTimestamp())->first();
+
+        return $registros ?? ['estado' => 'no_investigado', 'registros' => []];
     }
 
     public function historialPerfilPaciente(Request $request, string $paciente): JsonResponse
