@@ -98,8 +98,12 @@ class InsumosEnfermeriaController extends Controller
                 SUM(CASE WHEN e.cantidad > 0 AND (l.vencimiento IS NULL OR l.vencimiento >= ?) THEN e.cantidad ELSE 0 END) as cantidad_vendible,
                 SUM(CASE WHEN e.cantidad > 0 AND l.vencimiento < ? THEN e.cantidad ELSE 0 END) as cantidad_vencida', [now()->toDateString(), now()->toDateString(), now()->toDateString()])->groupBy('l.item_id');
 
+        $ideales = $this->acceso->conexion()->table('clinico_inventario_ideal_servicios')
+            ->where('area', $datos['area'] ?? '')->select(['item_id', 'stock_ideal']);
+
         return response()->json(['data' => $this->catalogo()->joinSub($stock, 'stock', 'stock.item_id', '=', 'i.id')
-            ->orderBy('i.nombre_comercial')->get(['i.id', 'i.nombre_comercial as nombre', 'i.clave as codigo', 'u.nombre as unidad', 'i.estado', 'p.estado as estado_producto', 'stock.cantidad', 'stock.fecha_vencimiento as fechaVencimiento', 'stock.cantidad_vendible as cantidadVendible', 'stock.cantidad_vencida as cantidadVencida'])]);
+            ->leftJoinSub($ideales, 'ideal', 'ideal.item_id', '=', 'i.id')
+            ->orderBy('i.nombre_comercial')->get(['i.id', 'i.nombre_comercial as nombre', 'i.clave as codigo', 'u.nombre as unidad', 'i.estado', 'p.estado as estado_producto', 'stock.cantidad', 'stock.fecha_vencimiento as fechaVencimiento', 'stock.cantidad_vendible as cantidadVendible', 'stock.cantidad_vencida as cantidadVencida', 'ideal.stock_ideal as stockIdeal'])]);
     }
 
     private function esEnfermeraAdministradora(Request $request): bool
