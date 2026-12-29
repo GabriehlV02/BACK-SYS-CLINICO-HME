@@ -358,6 +358,25 @@ class ImportarInventarioFarmaciaTest extends TestCase
         $this->assertDatabaseHas('existencias_lote', ['cantidad' => 30], 'usuarios');
     }
 
+    public function test_corrige_lote_y_vencimiento_sin_alterar_existencias(): void
+    {
+        $this->prepararRegistro();
+        $this->postJson('/api/v1/farmacia/medicamentos', $this->datosRegistro())->assertCreated();
+        $db = DB::connection('usuarios');
+        $ruta = '/api/v1/farmacia/medicamentos/'.$db->table('items_inventario')->value('id');
+        $datos = $this->getJson($ruta)->assertOk()->json('data');
+        $datos['existencias'][0]['lote'] = 'Nuevo-24';
+        $datos['existencias'][0]['vencimiento'] = '2029-02-30';
+        $this->putJson($ruta, $datos)->assertUnprocessable();
+        $datos['existencias'][0]['vencimiento'] = '2029-02-17';
+        $this->putJson($ruta, $datos)->assertOk();
+        $this->getJson($ruta)->assertOk()->assertJsonPath('data.existencias.0.lote', 'Nuevo-24')->assertJsonPath('data.existencias.0.vencimiento', '2029-02-17');
+        $this->assertDatabaseHas('lotes_items', ['clave' => 'NUEVO-24', 'numero' => 'Nuevo-24'], 'usuarios');
+        $this->assertDatabaseHas('existencias_lote', ['cantidad' => 30], 'usuarios');
+        $this->assertDatabaseCount('ajustes_existencias_farmacia', 0, 'usuarios');
+        $this->putJson($ruta, $datos)->assertConflict();
+    }
+
     public function test_edita_datos_y_precios_sin_cambiar_lotes_ni_existencias(): void
     {
         $this->prepararRegistro();

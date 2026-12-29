@@ -41,7 +41,7 @@ class EditarMedicamento
         $existencias = $db->table('existencias_lote as e')->join('lotes_items as l', 'l.id', '=', 'e.lote_id')
             ->join('almacenes_inventario as a', 'a.id', '=', 'e.almacen_id')->join('sucursales_inventario as s', 's.id', '=', 'a.sucursal_id')
             ->where('l.item_id', $registro->id)->orderBy('e.id')
-            ->get(['e.id', 'e.cantidad', 'a.id as almacen', 'a.nombre as almacenNombre', 's.nombre as sucursal', 'l.numero as lote', 'l.vencimiento'])
+            ->get(['e.id', 'e.cantidad', 'l.id as loteId', 'a.id as almacen', 'a.nombre as almacenNombre', 's.nombre as sucursal', 'l.numero as lote', 'l.vencimiento'])
             ->map(fn (object $e): array => (array) $e)->all();
 
         return ['id' => (int) $registro->id, 'nombre' => $registro->nombre_comercial, 'generico' => $registro->generico,
@@ -57,7 +57,8 @@ class EditarMedicamento
         try {
             return $db->transaction(function () use ($db, $item, $datos, $permitidos, $usuario): array {
                 $actual = $this->registro($db, $item, $permitidos, true);
-                $existencias = $db->table('existencias_lote')->whereIn('lote_id', $db->table('lotes_items')->where('item_id', $item)->select('id'))
+                $lotes = $db->table('lotes_items')->where('item_id', $item)->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+                $existencias = $db->table('existencias_lote')->whereIn('lote_id', $lotes->keys())
                     ->orderBy('id')->lockForUpdate()->get()->keyBy('id');
                 $datos['barras'] = CamposOpcionalesMedicamento::barras($datos['barras'] ?? null);
                 $activo = fn (string $tabla) => Rule::exists('usuarios.'.$tabla, 'id')->where('activo', true);
@@ -73,14 +74,23 @@ class EditarMedicamento
                     'venta1' => 'nullable|numeric|decimal:0,2|min:0|max:99999999', 'venta2' => 'nullable|numeric|decimal:0,2|min:0|max:99999999',
                     'version' => 'required|string|size:64', 'lotes' => 'prohibited', 'cantidad' => 'prohibited', 'almacen' => 'prohibited',
                     'existencias' => 'sometimes|array|list|max:200',
-                    'existencias.*' => 'required|array:id,cantidad,almacen,almacenNombre,sucursal,lote,vencimiento',
+                    'existencias.*' => 'required|array:id,cantidad,almacen,almacenNombre,sucursal,loteId,lote,vencimiento',
                     'existencias.*.id' => 'required|integer|min:1|distinct',
+                    'existencias.*.lote' => 'sometimes|nullable|string|max:100',
+                    'existencias.*.vencimiento' => 'sometimes|nullable|date_format:Y-m-d',
                     'existencias.*.cantidad' => 'required|numeric|decimal:0,3|min:0|max:99999999',
                 ])->validate();
                 abort_unless(hash_equals($this->presentar($db, $actual)['version'], $d['version']), 409, 'El ítem o sus existencias cambiaron en otra sesión. Cierra y vuelve a abrir la edición.');
+                $cambiosLote = [];
                 foreach ($d['existencias'] ?? [] as $cambio) {
                     $existencia = $existencias->get($cambio['id']);
                     abort_unless($existencia && ($permitidos === null || in_array((int) $existencia->almacen_id, $permitidos, true)), 403, 'No tienes acceso a estas existencias.');
+                    $lote = $lotes->get($existencia->lote_id);
+                    $numero = array_key_exists('lote', $cambio) ? CamposOpcionalesMedicamento::lote($cambio['lote']) : $lote->numero;
+                    $fecha = array_key_exists('vencimiento', $cambio) ? $cambio['vencimiento'] : $lote->vencimiento;
+                    $valores = ['numero' => $numero, 'vencimiento' => $fecha];
+                    abort_if(isset($cambiosLote[$lote->id]) && $cambiosLote[$lote->id] !== $valores, 422, 'El mismo lote debe tener el mismo número y vencimiento en todos los almacenes.');
+                    $cambiosLote[$lote->id] = $valores;
                     $anterior = (int) round((float) $existencia->cantidad * 1000);
                     $nueva = (int) round((float) $cambio['cantidad'] * 1000);
                     if ($anterior === $nueva) {
@@ -124,6 +134,19 @@ class EditarMedicamento
                 }
                 if ($preciosModificados !== []) {
                     $db->table('lotes_items')->where('item_id', $item)->update([...$preciosModificados, 'updated_at' => now()]);
+                }
+
+                foreach ($cambiosLote as $id => $valores) {
+                    $lote = $lotes->get($id);
+                    if ($lote->numero === $valores['numero'] && $lote->vencimiento === $valores['vencimiento']) {
+                        continue;
+                    }
+                    if ($lote->numero !== $valores['numero']) {
+                        $claveLote = $valores['numero'] === null ? null : Str::upper(Str::ascii(Str::squish($valores['numero'])));
+                        abort_if($claveLote !== null && $lotes->contains(fn (object $otro): bool => $otro->id !== $id && $otro->clave === $claveLote), 422, 'Ese lote ya está registrado para este medicamento.');
+                        $valores['clave'] = $claveLote;
+                    }
+                    $db->table('lotes_items')->where('item_id', $item)->where('id', $id)->update([...$valores, 'updated_at' => now()]);
                 }
 
                 return $this->obtener($db, $item, $permitidos);
