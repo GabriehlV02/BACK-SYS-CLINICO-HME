@@ -13,6 +13,9 @@ class SolicitudesEstudiosEmergenciaController extends Controller
 {
     private function autorizar(Request $request, string $area, AccesoCompartido $acceso, bool $escribir = false): void
     {
+        if ($area === 'laboratorio' && ($acceso->esAdministrador($request->user()->id) || (! $escribir && in_array('LABORATORIO_INFORMAR', $acceso->permisos($request->user()->id), true)))) {
+            return;
+        }
         $acceso->exigir($request->user()->id, ($area === 'laboratorio' ? 'LABORATORIO_' : 'IMAGENOLOGIA_').($escribir ? 'INFORMAR' : 'VER'));
     }
 

@@ -14,6 +14,11 @@ class AtencionConsultaTest extends TestCase
 {
     use RefreshDatabase;
 
+    protected function beforeRefreshingDatabase(): void
+    {
+        $this->prepararReferenciasContablesDePrueba();
+    }
+
     public function test_atencion_exige_sesion(): void
     {
         $this->getJson('/api/v1/citas/registro-atencion')->assertUnauthorized();
@@ -196,6 +201,12 @@ class AtencionConsultaTest extends TestCase
 
         $guardado = json_decode(DB::table('atenciones_consulta')->where('cita_id', $cita)->value('contenido'), true, 512, JSON_THROW_ON_ERROR);
         $this->assertSame($recetas, $guardado['documentos']['recetas']);
+        $this->assertDatabaseHas('prescripciones_consulta', [
+            'cita_id' => $cita,
+            'tipo' => 'Medicamento',
+            'nombre' => 'Medicamento de prueba',
+            'cantidad' => 1,
+        ]);
         $this->assertSame($ordenes, $guardado['documentos']['ordenes']);
         $this->assertSame($antecedentes, $guardado['antecedentesEstructurados']);
         $this->getJson($url)->assertOk()->assertJsonPath('data.contenido.notas', 'Nueva evolución')->assertJsonPath('data.contenido.revision.general', $contenido['revision']['general']);

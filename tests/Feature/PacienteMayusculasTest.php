@@ -11,6 +11,11 @@ class PacienteMayusculasTest extends TestCase
 {
     use RefreshDatabase;
 
+    protected function beforeRefreshingDatabase(): void
+    {
+        $this->prepararReferenciasContablesDePrueba();
+    }
+
     public function test_guarda_en_mayusculas_identidad_domicilio_responsable_y_admision(): void
     {
         $this->withoutMiddleware(VerificarSesionCompartida::class);

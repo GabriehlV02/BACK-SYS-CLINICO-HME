@@ -184,16 +184,7 @@ class OperacionLaboratorio
             foreach ($d['estudios'] as $e) {
                 $this->formulas->exigir(! in_array($e['id'], $usados, true), 'Estos estudios ya están pendientes para esta consulta.');
                 $tipo = collect($catalogo['tipos'])->firstWhere('id', $e['id']);
-                if ($tipo) {
-                    $categoria = collect($catalogo['categorias'])->firstWhere('id', $tipo['categoriaId']);
-                    $this->formulas->exigir($tipo['activo'] && ($categoria['activa'] ?? true), 'Uno de los estudios fue desactivado.');
-                }
-                $parametros = $tipo['parametros'] ?? [['id' => $e['id'], 'nombre' => $e['nombre'], 'tipo' => 'texto', 'unidad' => '', 'referencia' => '']];
-                $estudios[] = ['id' => $e['id'], 'nombre' => $tipo['nombre'] ?? $e['nombre'], 'tipoMuestra' => $tipo['tipoMuestra'] ?? '',
-                    'mostrarNotas' => $tipo['mostrarNotas'] ?? ! empty($tipo['notas']), 'mostrarMetodologia' => $tipo['mostrarMetodologia'] ?? ! empty($tipo['metodologia']),
-                    ...(($tipo['mostrarNotas'] ?? ! empty($tipo['notas'])) && isset($tipo['notas']) ? ['notas' => trim($tipo['notas'])] : []),
-                    ...(($tipo['mostrarMetodologia'] ?? ! empty($tipo['metodologia'])) && isset($tipo['metodologia']) ? ['metodologia' => trim($tipo['metodologia'])] : []),
-                    'resultados' => array_map(fn (array $p): array => [...collect($p)->except(['id', 'nombre', 'categoria'])->all(), 'id' => (string) Str::uuid(), 'parametroId' => $p['id'], 'parametro' => $p['nombre'], 'valor' => ''], $parametros)];
+                $estudios[] = $this->prepararEstudio($e, $tipo, $catalogo);
             }
             $fecha = now()->toISOString();
             $solicitud = [...$d, 'medico' => $d['medico'] ?? '', 'estudios' => $estudios, 'fecha' => $fecha, 'actualizadoEn' => $fecha, 'estado' => 'pendiente', 'observacion' => '', 'solicitadoPor' => $responsable];
@@ -201,6 +192,27 @@ class OperacionLaboratorio
 
             return [...$solicitud, 'revision' => 1];
         });
+    }
+
+    /**
+     * @param  array<string, mixed>  $e
+     * @param  array<string, mixed>|null  $tipo
+     * @param  array<string, mixed>  $catalogo
+     * @return array<string, mixed>
+     */
+    private function prepararEstudio(array $e, ?array $tipo, array $catalogo): array
+    {
+        if ($tipo) {
+            $categoria = collect($catalogo['categorias'])->firstWhere('id', $tipo['categoriaId']);
+            $this->formulas->exigir($tipo['activo'] && ($categoria['activa'] ?? true), 'Uno de los estudios fue desactivado.');
+        }
+        $parametros = $tipo['parametros'] ?? [];
+
+        return [...($tipo === null ? ['sinConfigurar' => true] : []), 'id' => $e['id'], 'nombre' => $tipo['nombre'] ?? $e['nombre'], 'tipoMuestra' => $tipo['tipoMuestra'] ?? '',
+            'mostrarNotas' => $tipo['mostrarNotas'] ?? ! empty($tipo['notas']), 'mostrarMetodologia' => $tipo['mostrarMetodologia'] ?? ! empty($tipo['metodologia']),
+            ...(($tipo['mostrarNotas'] ?? ! empty($tipo['notas'])) && isset($tipo['notas']) ? ['notas' => trim($tipo['notas'])] : []),
+            ...(($tipo['mostrarMetodologia'] ?? ! empty($tipo['metodologia'])) && isset($tipo['metodologia']) ? ['metodologia' => trim($tipo['metodologia'])] : []),
+            'resultados' => array_map(fn (array $p): array => [...collect($p)->except(['id', 'nombre', 'categoria'])->all(), 'id' => (string) Str::uuid(), 'parametroId' => $p['id'], 'parametro' => $p['nombre'], 'valor' => ''], $parametros)];
     }
 
     /** @return array<string, mixed> */
@@ -230,7 +242,8 @@ class OperacionLaboratorio
                 'fechaResultado' => 'sometimes|nullable|date_format:Y-m-d', 'observacion' => 'present|nullable|string|max:3000',
                 'registradoPor' => 'sometimes|nullable|string|max:250', 'solicitadoPor' => 'sometimes|nullable|string|max:250',
                 'procedencia' => 'sometimes|in:recepcion,consultorio', 'prioridad' => 'sometimes|in:normal,urgente', 'indicaciones' => 'sometimes|nullable|string|max:3000',
-                'tomaMuestra' => 'sometimes|nullable|array:tomadaEn,registradaEn,registradoPor,observaciones,muestras',
+                'tomaMuestra.id' => 'sometimes|uuid',
+                'tomaMuestra' => 'sometimes|nullable|array:id,tomadaEn,registradaEn,registradoPor,observaciones,muestras',
                 'tomaMuestra.tomadaEn' => 'required_with:tomaMuestra|date', 'tomaMuestra.registradaEn' => 'required_with:tomaMuestra|date',
                 'tomaMuestra.registradoPor' => 'required_with:tomaMuestra|string|max:250', 'tomaMuestra.observaciones' => 'present_with:tomaMuestra|nullable|string|max:2000',
                 'tomaMuestra.muestras' => 'required_with:tomaMuestra|array|min:1|max:100', 'tomaMuestra.muestras.*' => 'array:estudioId,tipoMuestra',
@@ -342,7 +355,30 @@ class OperacionLaboratorio
                 $ids = array_column($d['muestras'], 'estudioId');
                 $esperados = array_column($s['estudios'], 'id');
                 $this->formulas->exigir(count($ids) === count($esperados) && ! array_diff($esperados, $ids), 'Registra una muestra para cada estudio.');
-                $s['tomaMuestra'] = ['tomadaEn' => $tomada->toISOString(), 'registradaEn' => $fecha, 'registradoPor' => $responsable, 'observaciones' => trim($d['observaciones'] ?? ''), 'muestras' => $d['muestras']];
+                $catalogo = null;
+                foreach ($s['estudios'] as $indice => $estudio) {
+                    if (empty($estudio['sinConfigurar'])) {
+                        continue;
+                    }
+                    $catalogo ??= $this->catalogo();
+                    $tipos = collect($catalogo['tipos']);
+                    $tipo = $tipos->firstWhere('id', $estudio['id']) ?? $tipos->firstWhere('inventarioId', $estudio['id']);
+                    if (! $tipo) {
+                        $coincidencias = $tipos->filter(fn (array $t): bool => mb_strtolower($t['nombre']) === mb_strtolower($estudio['nombre']));
+                        $tipo = $coincidencias->count() === 1 ? $coincidencias->first() : null;
+                    }
+                    $this->formulas->exigir($tipo !== null, 'Configura el examen '.$estudio['nombre'].' antes de procesar la muestra.');
+                    $s['estudios'][$indice] = $this->prepararEstudio($estudio, $tipo, $catalogo);
+                    $s['estudios'][$indice]['id'] = $tipo['id'];
+                    foreach ($d['muestras'] as &$item) {
+                        if ($item['estudioId'] === $estudio['id']) {
+                            $item['estudioId'] = $tipo['id'];
+                        }
+                    }
+                    unset($item);
+                }
+                $this->formulas->exigir(count(array_unique(array_column($s['estudios'], 'id'))) === count($s['estudios']), 'Revisa los estudios duplicados antes de procesar la muestra.');
+                $s['tomaMuestra'] = ['id' => (string) Str::uuid(), 'tomadaEn' => $tomada->toISOString(), 'registradaEn' => $fecha, 'registradoPor' => $responsable, 'observaciones' => trim($d['observaciones'] ?? ''), 'muestras' => $d['muestras']];
             } else {
                 $this->formulas->exigir(isset($s['tomaMuestra']), 'Registra primero la toma de muestra antes de cargar resultados.');
                 $diaToma = CarbonImmutable::parse($s['tomaMuestra']['tomadaEn'])->setTimezone('America/La_Paz')->toDateString();
@@ -386,6 +422,8 @@ class OperacionLaboratorio
             $s['actualizadoEn'] = $fecha;
             $s['revision']++;
             DB::table('laboratorio_solicitudes')->where('id', $id)->update(['contenido' => json_encode($s, JSON_THROW_ON_ERROR), 'estado' => $s['estado'], 'revision' => $s['revision'], 'updated_at' => now()]);
+
+            unset($s['versionesAnteriores']);
 
             return $s;
         });

@@ -157,7 +157,10 @@ class SolicitudesEmergenciasTest extends TestCase
         $this->getJson('/api/emergencias/solicitudes-estudios?area=laboratorio')->assertUnauthorized();
         $id = $this->cuenta();
         $ordenId = $this->postJson("/api/emergencias/$id/orden", ['tipo' => 'laboratorio', 'titulo' => 'QA'])->assertOk()->json('ordenes.0.id');
-        $this->mock(AccesoCompartido::class)->shouldReceive('exigir')->andThrow(new HttpException(403));
+        $acceso = $this->mock(AccesoCompartido::class);
+        $acceso->shouldReceive('esAdministrador')->andReturn(false);
+        $acceso->shouldReceive('permisos')->andReturn([]);
+        $acceso->shouldReceive('exigir')->andThrow(new HttpException(403));
         $this->getJson('/api/emergencias/solicitudes-estudios?area=laboratorio')->assertForbidden();
         $this->postJson("/api/emergencias/solicitudes-estudios/$ordenId/recibir")->assertForbidden();
         $this->postJson("/api/emergencias/$id/orden", ['tipo' => 'medicamento', 'titulo' => 'Orden no autorizada'])->assertForbidden();

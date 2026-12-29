@@ -26,7 +26,7 @@ class FarmaciaAlmacenVencimientoTest extends TestCase
             'unidades_inventario (id bigint primary key, nombre text)',
             'items_inventario (id bigint primary key, producto_base_id bigint, unidad_id bigint, nombre_comercial text, marca text, clave text, codigo_barras text, estado text, descripcion text, presentacion text, precio_1 numeric(18,2), precio_2 numeric(18,2))',
             'clasificaciones_inventario (id uuid primary key, nombre text)',
-            'medicamento_componentes (item_id bigint, posicion smallint, familia_id uuid, concentracion varchar(40), unidad_concentracion varchar(40), primary key (item_id, posicion))',
+            'medicamento_componentes (item_id bigint, posicion smallint, familia_id uuid, componente varchar(150), concentracion varchar(40), unidad_concentracion varchar(40), primary key (item_id, posicion))',
             'lotes_items (id bigint primary key, item_id bigint, vencimiento date)',
             'existencias_lote (id bigserial primary key, almacen_id bigint, lote_id bigint, cantidad numeric(18,3))',
         ] as $tabla) {
@@ -71,8 +71,8 @@ class FarmaciaAlmacenVencimientoTest extends TestCase
         $familia = '11111111-1111-4111-8111-111111111111';
         $db->table('clasificaciones_inventario')->insert(['id' => $familia, 'nombre' => 'Familia QA']);
         $db->table('medicamento_componentes')->insert([
-            ['item_id' => 1, 'posicion' => 2, 'familia_id' => $familia, 'concentracion' => '250', 'unidad_concentracion' => 'mg'],
-            ['item_id' => 1, 'posicion' => 1, 'familia_id' => $familia, 'concentracion' => '500', 'unidad_concentracion' => 'mg'],
+            ['item_id' => 1, 'posicion' => 2, 'familia_id' => $familia, 'componente' => 'Principio QA', 'concentracion' => '250', 'unidad_concentracion' => 'mg'],
+            ['item_id' => 1, 'posicion' => 1, 'familia_id' => $familia, 'componente' => 'Principio QA', 'concentracion' => '500', 'unidad_concentracion' => 'mg'],
         ]);
 
         $this->getJson('/api/v1/farmacia/almacen/existencias?sucursal_id=1&almacenes%5B0%5D=1')
@@ -82,6 +82,7 @@ class FarmaciaAlmacenVencimientoTest extends TestCase
             ->assertJsonPath('data.0.detalle.presentacion', 'Caja')
             ->assertJsonPath('data.0.detalle.precio_1', '12.50')
             ->assertJsonCount(2, 'data.0.concentraciones')
+            ->assertJsonPath('data.0.concentraciones.0.componente', 'Principio QA')
             ->assertJsonPath('data.0.concentraciones.0.concentracion', '500')
             ->assertJsonPath('data.0.concentraciones.1.concentracion', '250');
     }

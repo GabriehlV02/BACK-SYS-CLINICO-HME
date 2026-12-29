@@ -11,6 +11,11 @@ class CitasPacientesTest extends TestCase
 {
     use RefreshDatabase;
 
+    protected function beforeRefreshingDatabase(): void
+    {
+        $this->prepararReferenciasContablesDePrueba();
+    }
+
     private function datos(): array
     {
         $this->travelTo(Carbon::parse('2026-10-30 07:00', 'America/La_Paz'));

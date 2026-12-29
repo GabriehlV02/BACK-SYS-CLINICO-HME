@@ -12,6 +12,11 @@ class HorariosConsultaTest extends TestCase
 {
     use RefreshDatabase;
 
+    protected function beforeRefreshingDatabase(): void
+    {
+        $this->prepararReferenciasContablesDePrueba();
+    }
+
     private function datos(): array
     {
         $this->withoutMiddleware(VerificarSesionCompartida::class);

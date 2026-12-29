@@ -10,6 +10,11 @@ class PacientePortalTest extends TestCase
 {
     use RefreshDatabase;
 
+    protected function beforeRefreshingDatabase(): void
+    {
+        $this->prepararReferenciasContablesDePrueba();
+    }
+
     public function test_consulta_por_ci_requiere_la_clave_interna(): void
     {
         config(['services.perfil_signos_token' => 'clave-portal-prueba']);

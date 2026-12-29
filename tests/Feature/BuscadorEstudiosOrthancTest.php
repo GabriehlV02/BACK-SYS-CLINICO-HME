@@ -11,6 +11,11 @@ class BuscadorEstudiosOrthancTest extends TestCase
 {
     use RefreshDatabase;
 
+    protected function beforeRefreshingDatabase(): void
+    {
+        $this->prepararReferenciasContablesDePrueba();
+    }
+
     private function estudio(int $numero): array
     {
         return ['ID' => sprintf('%08x', $numero).'-aaaaaaaa-bbbbbbbb-cccccccc-dddddddd', 'MainDicomTags' => ['StudyDescription' => 'Radiografia '.$numero, 'StudyDate' => '20261130', 'StudyInstanceUID' => '1.2.3.'.$numero], 'PatientMainDicomTags' => ['PatientID' => 'QA-'.$numero, 'PatientName' => 'Paciente^Prueba'], 'Series' => ['serie-1']];

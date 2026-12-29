@@ -246,6 +246,7 @@ Route::middleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::c
             Route::get('/solicitudes', [SolicitudesLaboratorioController::class, 'index']);
             Route::post('/solicitudes', [SolicitudesLaboratorioController::class, 'store'])->middleware(AutorizarLaboratorio::class.':solicitar');
             Route::get('/solicitudes/{solicitud}', [SolicitudesLaboratorioController::class, 'show'])->whereUuid('solicitud');
+            Route::post('/solicitudes/{solicitud}/revision', [SolicitudesLaboratorioController::class, 'revisar'])->whereUuid('solicitud')->middleware(AutorizarLaboratorio::class.':configurar');
             Route::post('/solicitudes/{solicitud}/muestra', [SolicitudesLaboratorioController::class, 'muestra'])->whereUuid('solicitud')->middleware(AutorizarLaboratorio::class.':informar');
             Route::post('/solicitudes/{solicitud}/recursos', [SolicitudesLaboratorioController::class, 'recursos'])->whereUuid('solicitud')->middleware(AutorizarLaboratorio::class.':informar');
             Route::put('/solicitudes/{solicitud}/resultados', [SolicitudesLaboratorioController::class, 'resultados'])->whereUuid('solicitud')->middleware(AutorizarLaboratorio::class.':informar');

@@ -10,6 +10,11 @@ class RegistrarPacienteTest extends TestCase
 {
     use RefreshDatabase;
 
+    protected function beforeRefreshingDatabase(): void
+    {
+        $this->prepararReferenciasContablesDePrueba();
+    }
+
     private function datosPaciente(): array
     {
         return [

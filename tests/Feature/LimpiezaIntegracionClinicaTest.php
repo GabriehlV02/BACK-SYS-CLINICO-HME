@@ -13,6 +13,11 @@ class LimpiezaIntegracionClinicaTest extends TestCase
 {
     use RefreshDatabase;
 
+    protected function beforeRefreshingDatabase(): void
+    {
+        $this->prepararReferenciasContablesDePrueba();
+    }
+
     public function test_conserva_solo_las_tablas_del_backend_operativo(): void
     {
         foreach (['pacientes', 'paciente_responsables', 'registros_admision_paciente', 'atenciones', 'emergencias', 'espacios_atencion', 'estancias_atencion', 'estancia_profesionales', 'estudios', 'estudios_ecografia', 'estudios_ecocardiograma', 'estudios_laboratorio', 'estudios_tomografia', 'migrations'] as $tabla) {

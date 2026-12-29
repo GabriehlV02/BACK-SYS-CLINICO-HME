@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Flows\Atenciones\PrescripcionesConsulta;
 use App\Flows\Atenciones\SincronizarOrdenVenta;
 use App\Flows\Autenticacion\AccesoCompartido;
+use App\Flows\Laboratorio\OperacionLaboratorio;
 use Illuminate\Database\Connection;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -213,6 +214,12 @@ class VentaProductosRecepcionController extends Controller
             'solicitud_id' => ['required', 'uuid'], 'cliente_id' => ['required_unless:origen,cocina', 'nullable', 'uuid'],
             'origen' => ['sometimes', Rule::in(['cocina', 'farmacia'])],
             'preventa_id' => ['nullable', 'uuid'],
+            'laboratorio' => ['sometimes', 'array:pacienteId,medico,profesionalId,indicaciones,prioridad'],
+            'laboratorio.pacienteId' => ['required_with:laboratorio', 'uuid'],
+            'laboratorio.medico' => ['nullable', 'string', 'max:250'],
+            'laboratorio.profesionalId' => ['nullable', 'uuid'],
+            'laboratorio.indicaciones' => ['nullable', 'string', 'max:3000'],
+            'laboratorio.prioridad' => ['sometimes', 'in:normal,urgente'],
             'preventa_revision' => ['required_with:preventa_id', 'integer', 'min:1'],
             'a_cuenta' => ['sometimes', 'boolean'],
             'usuario_deudor_id' => ['required_if:a_cuenta,true', 'nullable', 'uuid'],
@@ -259,12 +266,19 @@ class VentaProductosRecepcionController extends Controller
         if (($datos['origen'] ?? null) === 'cocina') {
             $datos['cliente_id'] = 'f02bce78-9354-4dce-b8cf-23974c16ee34';
         }
+        if (isset($datos['laboratorio'])) {
+            abort_if($esPreventa || isset($datos['origen']) || collect($datos['detalles'])->contains(fn (array $linea): bool => ! isset($linea['servicio_id']) || isset($linea['prescripcion_id']) || isset($linea['cita_id']) || (int) $linea['cantidad'] !== 1), 422, 'Selecciona únicamente exámenes individuales de laboratorio.');
+        }
         $huella = hash('sha256', json_encode($datos, JSON_THROW_ON_ERROR));
         $venta = DB::transaction(fn () => $db->transaction(function () use ($db, $datos, $usuarioId, $admin, $huella, $aCuenta, $esPreventa) {
             $db->table('usuarios_sistema')->where('id', $usuarioId)->lockForUpdate()->first();
             $existente = $esPreventa ? null : $db->table('ventas_clinicas_solicitudes')->where('solicitud_id', $datos['solicitud_id'])->first();
             if ($existente) {
                 abort_unless($existente->usuario_id === $usuarioId && hash_equals($existente->huella, $huella), 409, 'Esta solicitud ya fue utilizada con otros datos.');
+
+                if (isset($datos['laboratorio']) && ! DB::table('laboratorio_solicitudes')->where('id', $datos['solicitud_id'])->where('consulta_id', 'venta-'.$existente->venta_id)->exists()) {
+                    $this->registrarLaboratorio($datos, $existente->venta_id, $usuarioId);
+                }
 
                 return $db->table('carritos_venta')->where('id', $existente->venta_id)->first();
             }
@@ -474,6 +488,11 @@ class VentaProductosRecepcionController extends Controller
                 $db->table('ventas_clinicas_solicitudes')->insert(['solicitud_id' => $datos['solicitud_id'], 'usuario_id' => $usuarioId, 'venta_id' => $ventaId, 'huella' => $huella, 'pagos' => json_encode($datos['pagos'], JSON_THROW_ON_ERROR), 'cambio' => $aCuenta ? 0 : ($pagado - ($subtotal - $descuento)) / 100, 'created_at' => $ahora, 'updated_at' => $ahora]);
             }
 
+            if (isset($datos['laboratorio'])) {
+                abort_unless($pacienteId === $datos['laboratorio']['pacienteId'] && $servicios->every(fn (object $servicio): bool => $this->tipoEstudio($servicio) === 'LABORATORIO'), 422, 'Revisa el paciente y los servicios de laboratorio.');
+                $this->registrarLaboratorio($datos, $ventaId, $usuarioId);
+            }
+
             return $db->table('carritos_venta')->where('id', $ventaId)->first();
         }, 3));
 
@@ -488,6 +507,26 @@ class VentaProductosRecepcionController extends Controller
         }
 
         return response()->json(['data' => $venta, 'ordenes_pendientes' => $pendiente], 201);
+    }
+
+    /** @param array<string, mixed> $datos */
+    private function registrarLaboratorio(array $datos, string $ventaId, string $usuarioId): void
+    {
+        $paciente = DB::table('pacientes')->where('id', $datos['laboratorio']['pacienteId'])->first() ?? abort(422, 'Paciente no encontrado.');
+        $operacion = app(OperacionLaboratorio::class);
+        $tipos = collect($operacion->catalogo(true)['tipos']);
+        $estudios = [];
+        foreach ($datos['detalles'] as $linea) {
+            $id = 'servicio-'.$linea['servicio_id'];
+            $codigo = 'SRV-'.str_pad((string) $linea['servicio_id'], 6, '0', STR_PAD_LEFT);
+            $tipo = $tipos->firstWhere('inventarioId', $id) ?? $tipos->first(fn (array $t): bool => empty($t['inventarioId']) && strtoupper($t['codigo']) === $codigo);
+            abort_unless($tipo, 422, 'Configura el examen '.$codigo.' antes de cobrar.');
+            $estudios[] = ['id' => $tipo['id'], 'nombre' => $tipo['nombre']];
+        }
+        $operacion->crear([...$datos['laboratorio'], 'id' => $datos['solicitud_id'], 'consultaId' => 'venta-'.$ventaId,
+            'paciente' => trim($paciente->nombres.' '.$paciente->apellido_paterno.' '.$paciente->apellido_materno),
+            'ci' => $paciente->ci, 'medico' => $datos['laboratorio']['medico'] ?? '', 'origen' => 'ambulatorio',
+            'procedencia' => 'recepcion', 'estudios' => $estudios], $usuarioId);
     }
 
     private function tipoEstudio(object $servicio): ?string

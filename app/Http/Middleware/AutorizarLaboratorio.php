@@ -19,10 +19,13 @@ class AutorizarLaboratorio
     public function handle(Request $request, Closure $next, string $operacion = 'leer'): Response
     {
         abort_unless($request->user(), 401);
+        $request->attributes->set('laboratorioCompleto', true);
         if ($this->acceso->esAdministrador($request->user()->id)) {
             return $next($request);
         }
         $permisos = $this->acceso->permisos($request->user()->id);
+        $request->attributes->set('laboratorioCompleto', (bool) array_intersect(['LABORATORIO_VER', 'LABORATORIO_INFORMAR'], $permisos));
+        $request->attributes->set('laboratorioClinico', (bool) array_intersect(['CONSULTAS_ATENDER', 'INTERNACION_VER', 'INTERNACION_GESTIONAR'], $permisos));
         $permitidos = match ($operacion) {
             'configurar', 'importar' => [],
             'informar' => ['LABORATORIO_INFORMAR'],

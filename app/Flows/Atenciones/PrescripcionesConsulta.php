@@ -14,7 +14,7 @@ class PrescripcionesConsulta
         $documentos = $contenido['documentos']['ordenes'] ?? [];
         foreach ($contenido['documentos']['recetas'] ?? [] as $receta) {
             foreach ($receta['receta']['medicamentos'] ?? [] as $medicamento) {
-                $documentos[] = ['tipo' => 'Medicamento', 'detalle' => $medicamento['nombre'], 'itemId' => $medicamento['catalogoId'] ?? '', 'cantidad' => $medicamento['cantidad'] ?: 1];
+                $documentos[] = ['tipo' => 'Medicamento', 'detalle' => $medicamento['nombre'], 'itemId' => $medicamento['catalogoId'] ?? '', 'cantidad' => ($medicamento['cantidad'] ?? null) ?: 1];
             }
         }
         $entradas = [];

@@ -105,6 +105,7 @@ class LaboratorioPersistenciaTest extends TestCase
         $this->getJson('/api/v1/laboratorio/solicitudes')->assertOk();
         $this->putJson('/api/v1/laboratorio/catalogo', $this->catalogo())->assertForbidden();
         $this->postJson('/api/v1/laboratorio/solicitudes/'.Str::uuid().'/muestra', [])->assertForbidden();
+        $this->postJson('/api/v1/laboratorio/solicitudes/'.Str::uuid().'/revision', [])->assertForbidden();
         $this->postJson('/api/v1/laboratorio/importacion', [])->assertForbidden();
         $this->assertDatabaseCount('laboratorio_solicitudes', 0);
     }
@@ -199,6 +200,8 @@ class LaboratorioPersistenciaTest extends TestCase
         $ruta = '/api/v1/laboratorio/solicitudes/'.$orden['id'].'/recursos';
         $this->postJson($ruta, $uso)->assertOk()->assertJsonPath('data.recursos.0.insumo.nombre', 'Reactivo QA')->assertJsonPath('data.recursos.0.registradoPor', 'Operador QA');
         $this->postJson($ruta, $uso)->assertOk()->assertJsonCount(1, 'data.recursos');
+        $this->postJson($ruta, [...$uso, 'lote' => 'OTRO'])->assertConflict();
+        $this->postJson($ruta, [...$uso, 'vencimiento' => '2020-01-01'])->assertUnprocessable();
         $uso['id'] = (string) Str::uuid();
         $this->postJson($ruta, $uso)->assertConflict();
         $this->assertDatabaseHas('laboratorio_solicitudes', ['id' => $orden['id'], 'revision' => 2]);
@@ -238,6 +241,71 @@ class LaboratorioPersistenciaTest extends TestCase
         $datos['id'] = (string) Str::uuid();
         $this->postJson('/api/v1/laboratorio/solicitudes', $datos)->assertCreated()->assertJsonPath('data.id', $orden['id']);
         $this->assertDatabaseCount('laboratorio_solicitudes', 1);
+    }
+
+    public function test_consultorio_recupera_solo_ordenes_del_paciente_y_descarta_ci_ambiguo(): void
+    {
+        $this->preparar();
+        $orden = $this->orden();
+        $paciente = (string) Str::uuid();
+        $otro = (string) Str::uuid();
+        DB::statement('CREATE TABLE pacientes (id text primary key, ci text)');
+        DB::table('pacientes')->insert(['id' => $paciente, 'ci' => $orden['ci']]);
+        $url = '/api/v1/laboratorio/solicitudes?pacienteId='.$paciente;
+        $this->getJson($url)->assertOk()->assertJsonCount(1, 'data');
+        DB::table('pacientes')->insert(['id' => $otro, 'ci' => $orden['ci']]);
+        $this->getJson($url)->assertOk()->assertJsonCount(0, 'data');
+        DB::table('laboratorio_solicitudes')->update(['contenido' => json_encode([...$orden, 'pacienteId' => $paciente], JSON_THROW_ON_ERROR)]);
+        $this->getJson($url)->assertOk()->assertJsonCount(1, 'data');
+        $this->getJson('/api/v1/laboratorio/solicitudes?pacienteId='.$otro)->assertOk()->assertJsonCount(0, 'data');
+    }
+
+    public function test_examen_sin_configurar_no_admite_muestra_hasta_vincular_catalogo(): void
+    {
+        $this->preparar();
+        $url = '/api/v1/laboratorio/solicitudes';
+        $datos = ['id' => (string) Str::uuid(), 'paciente' => 'Paciente QA', 'ci' => 'QA-001', 'consultaId' => 'emergencia-qa',
+            'medico' => 'Médico QA', 'origen' => 'ambulatorio', 'estudios' => [['id' => 'bio', 'nombre' => 'Bioquímica QA']]];
+        $orden = $this->postJson($url, $datos)->assertCreated()->assertJsonPath('data.estudios.0.sinConfigurar', true)->assertJsonCount(0, 'data.estudios.0.resultados')->json('data');
+        $this->postJson($url.'/'.$orden['id'].'/muestra', ['revision' => 1, 'tomadaEn' => '2026-12-22T14:00:00Z', 'observaciones' => '', 'muestras' => [['estudioId' => 'bio', 'tipoMuestra' => 'Sangre']]])->assertUnprocessable();
+        $this->putJson('/api/v1/laboratorio/catalogo', $this->catalogo())->assertOk();
+        $procesada = $this->muestra($orden);
+        $this->assertArrayNotHasKey('sinConfigurar', $procesada['estudios'][0]);
+        $this->assertCount(2, $procesada['estudios'][0]['resultados']);
+        $this->assertTrue(Str::isUuid($procesada['tomaMuestra']['id']));
+    }
+
+    public function test_revision_de_informe_archiva_los_valores_y_requiere_nueva_toma_tras_rechazo(): void
+    {
+        $this->preparar();
+        $orden = $this->muestra($this->orden());
+        $url = '/api/v1/laboratorio/solicitudes/'.$orden['id'];
+        $final = $this->putJson($url.'/resultados', $this->resultados($orden, true))->assertOk()->json('data');
+        $datos = ['revision' => $final['revision'], 'motivo' => 'Corrección de QA', 'accion' => 'corregir'];
+        $actual = $this->postJson($url.'/revision', $datos)->assertOk()->assertJsonPath('data.estado', 'en_proceso')->assertJsonMissingPath('data.finalizadoEn')->assertJsonMissingPath('data.versionesAnteriores')->json('data');
+        $this->postJson($url.'/revision', $datos)->assertConflict();
+        $registro = json_decode(DB::table('laboratorio_solicitudes')->value('contenido'), true, 512, JSON_THROW_ON_ERROR);
+        $this->assertSame($final['estudios'], $registro['versionesAnteriores'][0]['estudios']);
+        $nueva = $this->postJson($url.'/revision', [...$datos, 'revision' => $actual['revision'], 'accion' => 'rechazar_muestra'])->assertOk()->assertJsonPath('data.estado', 'pendiente')->assertJsonMissingPath('data.tomaMuestra')->assertJsonPath('data.estudios.0.resultados.0.valor', '')->json('data');
+        $this->putJson($url.'/resultados', $this->resultados($nueva, true))->assertUnprocessable();
+        $this->postJson($url.'/revision', [...$datos, 'revision' => $nueva['revision'], 'accion' => 'anular'])->assertOk()->assertJsonPath('data.estado', 'anulado');
+    }
+
+    public function test_sincronizacion_incremental_y_privacidad_de_recepcion(): void
+    {
+        $this->preparar();
+        $orden = $this->orden();
+        $url = '/api/v1/laboratorio/solicitudes';
+        $this->travel(15)->seconds();
+        $corte = $this->getJson($url)->assertOk()->json('corte');
+        $this->getJson($url.'?desde='.urlencode($corte))->assertOk()->assertJsonCount(0, 'data');
+        $this->muestra($orden);
+        $this->getJson($url.'?desde='.urlencode($corte))->assertOk()->assertJsonPath('data.0.revision', 2);
+        $acceso = $this->mock(AccesoCompartido::class);
+        $acceso->shouldReceive('esAdministrador')->andReturn(false);
+        $acceso->shouldReceive('permisos')->andReturn(['RECEPCION_CAJA_VER']);
+        $this->getJson($url)->assertOk()->assertJsonCount(0, 'data.0.estudios.0.resultados')->assertJsonMissingPath('data.0.tomaMuestra');
+        $this->getJson($url.'/'.$orden['id'])->assertOk()->assertJsonCount(0, 'data.estudios.0.resultados');
     }
 
     public function test_sin_sesion_no_puede_leer_datos_de_laboratorio(): void

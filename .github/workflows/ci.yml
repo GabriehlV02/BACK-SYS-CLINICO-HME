@@ -37,6 +37,9 @@ jobs:
       USUARIOS_DB_DATABASE: sys_conta_hme_test
       USUARIOS_DB_USERNAME: postgres
       USUARIOS_DB_PASSWORD: postgres
+      HME_MAYUSCULAS_TEST_DATABASE: sys_conta_hme_test
+      DB_USERNAME: postgres
+      DB_PASSWORD: postgres
     steps:
       - name: Descargar código
         uses: actions/checkout@v4

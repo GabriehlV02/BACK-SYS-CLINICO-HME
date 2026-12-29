@@ -581,7 +581,7 @@ class VentaProductosRecepcionTest extends TestCase
         $this->assertEquals(5, DB::table('existencias_lote')->where('id', 2)->value('cantidad'));
     }
 
-    public function test_cobro_de_imagenologia_crea_orden_y_el_reintento_no_duplica(): void
+    private function prepararCobroEstudio(): array
     {
         $db = DB::connection();
         $db->statement('ALTER TABLE clientes ADD COLUMN paciente_id text');
@@ -603,6 +603,39 @@ class VentaProductosRecepcionTest extends TestCase
         unset($datos['caja_id'], $datos['almacen_id']);
         $datos['usar_asignacion_usuario'] = true;
         $datos['pagos'] = [['metodo' => 'Efectivo', 'monto' => 60], ['metodo' => 'QR', 'monto' => 60]];
+
+        return [$db, $datos, $paciente];
+    }
+
+    public function test_laboratorio_valida_antes_de_cobrar_y_no_duplica_la_orden(): void
+    {
+        [$db, $datos, $paciente] = $this->prepararCobroEstudio();
+        (require database_path('migrations/2026_12_23_145215_create_laboratorio_operacion_tables.php'))->up();
+        $db->statement('CREATE TABLE estudios_laboratorio (id text primary key, estudio_id text unique, created_at text, updated_at text)');
+        foreach (['ci', 'nombres', 'apellido_paterno', 'apellido_materno'] as $campo) {
+            $db->statement("ALTER TABLE pacientes ADD COLUMN $campo text");
+        }
+        $db->table('pacientes')->update(['ci' => 'QA123', 'nombres' => 'Paciente QA']);
+        $db->table('tipos_inventario')->where('id', 2)->update(['nombre' => 'LABORATORIO']);
+        $db->table('servicios')->update(['nombre' => 'Hemograma']);
+        $datos['laboratorio'] = ['pacienteId' => $paciente, 'prioridad' => 'urgente'];
+        $url = '/api/v1/recepcion/ventas';
+        $this->postJson($url, $datos)->assertUnprocessable();
+        $this->assertDatabaseCount('carritos_venta', 0);
+        $db->table('laboratorio_configuracion')->update(['contenido' => json_encode(['categorias' => [], 'tipos' => [[
+            'id' => 'hemograma', 'nombre' => 'Hemograma', 'activo' => true, 'inventarioId' => 'servicio-2', 'categoriaId' => '',
+            'parametros' => [['id' => 'qa', 'nombre' => 'QA', 'tipo' => 'numero']],
+        ]]], JSON_THROW_ON_ERROR)]);
+        $id = $this->postJson($url, $datos)->assertCreated()->json('data.id');
+        $this->postJson($url, $datos)->assertCreated()->assertJsonPath('data.id', $id);
+        $this->assertDatabaseCount('carritos_venta', 1);
+        $this->assertDatabaseCount('laboratorio_solicitudes', 1);
+        $this->assertDatabaseHas('laboratorio_solicitudes', ['id' => $datos['solicitud_id'], 'consulta_id' => 'venta-'.$id]);
+    }
+
+    public function test_cobro_de_imagenologia_crea_orden_y_el_reintento_no_duplica(): void
+    {
+        [$db, $datos, $paciente] = $this->prepararCobroEstudio();
         $this->getJson('/api/v1/recepcion/ventas/opciones')->assertOk()->assertJsonPath('asignacion_usuario.caja_id', 1)->assertJsonPath('asignacion_usuario.almacen_id', 1);
         $id = $this->postJson('/api/v1/recepcion/ventas', $datos)->assertCreated()->assertJsonPath('ordenes_pendientes', false)->json('data.id');
         $this->postJson('/api/v1/recepcion/ventas', $datos)->assertCreated()->assertJsonPath('data.id', $id)->assertJsonPath('ordenes_pendientes', false);

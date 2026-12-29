@@ -12,6 +12,11 @@ class OrthancControllerTest extends TestCase
 {
     use RefreshDatabase;
 
+    protected function beforeRefreshingDatabase(): void
+    {
+        $this->prepararReferenciasContablesDePrueba();
+    }
+
     public function test_eliminar_estudio_invalida_la_lista_en_cache(): void
     {
         $this->withoutMiddleware(VerificarSesionCompartida::class);
