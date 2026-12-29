@@ -103,6 +103,11 @@ class InsumosEnfermeriaTest extends TestCase
         ]);
         $this->withoutMiddleware([VerificarSesionCompartida::class, RegistrarAuditoriaAccion::class]);
         $this->actingAs(new GenericUser(['id' => '11111111-1111-4111-8111-111111111111', 'nombres' => 'Enfermeria']));
+        $schema->create('roles', function (Blueprint $t): void {
+            $t->id();
+            $t->string('codigo');
+        });
+        (require database_path('migrations/2026_12_28_104604_create_inventario_ideal_servicios_table.php'))->up();
         $this->acceso([2]);
     }
 
@@ -112,6 +117,7 @@ class InsumosEnfermeriaTest extends TestCase
         $acceso->shouldReceive('conexion')->andReturn(DB::connection('usuarios'));
         $acceso->shouldReceive('almacenesPermitidos')->andReturn($almacenes);
         $acceso->shouldReceive('esAdministrador')->andReturn(false);
+        $acceso->shouldReceive('roles')->andReturnUsing(fn () => DB::connection('usuarios')->table('roles as r'));
         $acceso->shouldReceive('exigir')->withArgs(fn (string $id, string $permiso): bool => $permiso === 'FARMACIA_GESTIONAR')->andReturnUsing(function () use ($farmacia): void {
             abort_unless($farmacia, 403);
         });
@@ -257,5 +263,41 @@ class InsumosEnfermeriaTest extends TestCase
         $this->postJson(self::URL.'/solicitudes', $this->pedido())->assertCreated();
         $this->postJson(self::URL.'/solicitudes', $this->pedido(3))->assertStatus(409);
         $this->assertDatabaseCount('clinico_solicitudes_insumos', 1, 'usuarios');
+    }
+
+    public function test_registra_y_actualiza_el_stock_ideal_por_servicio_sin_modificar_existencias(): void
+    {
+        DB::connection('usuarios')->table('roles')->insert(['codigo' => 'ENFERMERA_ADMINISTRADORA']);
+        $antes = DB::connection('usuarios')->table('existencias_lote')->orderBy('id')->get()->toArray();
+        $this->postJson(self::URL.'/inventario-ideal', ['area' => 'emergencias', 'item_id' => 1, 'stock_ideal' => 20, 'cantidad' => 999])->assertOk();
+        $this->postJson(self::URL.'/inventario-ideal', ['area' => 'emergencias', 'item_id' => 1, 'stock_ideal' => 30])->assertOk();
+        $this->postJson(self::URL.'/inventario-ideal', ['area' => 'internacion', 'item_id' => 1, 'stock_ideal' => 10])->assertOk();
+        $this->getJson(self::URL.'/inventario-ideal?area=emergencias')->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.nombre', 'Jeringa');
+        $this->assertDatabaseHas('clinico_inventario_ideal_servicios', ['area' => 'emergencias', 'item_id' => 1, 'stock_ideal' => 30], 'usuarios');
+        $this->assertDatabaseHas('clinico_inventario_ideal_servicios', ['area' => 'internacion', 'item_id' => 1, 'stock_ideal' => 10], 'usuarios');
+        $this->assertDatabaseCount('clinico_inventario_ideal_servicios', 2, 'usuarios');
+        $this->assertEquals($antes, DB::connection('usuarios')->table('existencias_lote')->orderBy('id')->get()->toArray());
+        $this->getJson(self::URL.'/opciones')->assertOk()->assertJsonPath('puedeRegistrarInventario', true);
+    }
+
+    public function test_otras_funciones_incluido_administrador_no_registran_inventario_ideal(): void
+    {
+        foreach (['ADMINISTRADOR', 'FARMACIA', 'ENFERMERA', 'MEDICO'] as $rol) {
+            DB::connection('usuarios')->table('roles')->delete();
+            DB::connection('usuarios')->table('roles')->insert(['codigo' => $rol]);
+            $this->postJson(self::URL.'/inventario-ideal', ['area' => 'emergencias', 'item_id' => 1, 'stock_ideal' => 20])->assertForbidden();
+            $this->getJson(self::URL.'/inventario-ideal?area=emergencias')->assertForbidden();
+            $this->getJson(self::URL.'/opciones')->assertOk()->assertJsonPath('puedeRegistrarInventario', false);
+        }
+        $this->assertDatabaseCount('clinico_inventario_ideal_servicios', 0, 'usuarios');
+    }
+
+    public function test_inventario_ideal_rechaza_insumos_inexistentes_y_cantidades_invalidas(): void
+    {
+        DB::connection('usuarios')->table('roles')->insert(['codigo' => 'ENFERMERA_ADMINISTRADORA']);
+        $this->postJson(self::URL.'/inventario-ideal', ['area' => 'emergencias', 'item_id' => 999, 'stock_ideal' => 20])->assertUnprocessable();
+        $this->postJson(self::URL.'/inventario-ideal', ['area' => 'emergencias', 'item_id' => 1, 'stock_ideal' => -1])->assertUnprocessable()->assertJsonValidationErrors('stock_ideal');
+        $this->postJson(self::URL.'/inventario-ideal', ['area' => 'ajena', 'item_id' => 1, 'stock_ideal' => 20])->assertUnprocessable()->assertJsonValidationErrors('area');
+        $this->assertDatabaseCount('clinico_inventario_ideal_servicios', 0, 'usuarios');
     }
 }

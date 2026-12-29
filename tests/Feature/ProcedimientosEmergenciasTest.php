@@ -61,8 +61,7 @@ class ProcedimientosEmergenciasTest extends TestCase
             $t->integer('tipo_id');
             $t->string('estado');
         });
-        $schema->create('items_inventario', function (Blueprint $t): void {
-            $t->id();
+        $schema->table('items_inventario', function (Blueprint $t): void {
             $t->integer('producto_base_id');
             $t->string('nombre_comercial');
             $t->string('estado');

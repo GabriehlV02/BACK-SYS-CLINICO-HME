@@ -59,6 +59,30 @@ abstract class TestCase extends BaseTestCase
 
     protected function prepararReferenciasContablesDePrueba(): void
     {
+        $schema = Schema::connection('usuarios');
+        $schema->create('items_inventario', function (Blueprint $table): void {
+            $table->id();
+            foreach (['precio_1', 'precio_2', 'precio_3'] as $precio) {
+                $table->decimal($precio, 18, 2);
+            }
+        });
+        $schema->create('roles', function (Blueprint $table): void {
+            $table->uuid('id')->primary();
+            $table->string('codigo')->unique();
+            $table->string('nombre');
+            $table->text('descripcion')->nullable();
+            $table->boolean('activo');
+            $table->timestamps();
+        });
+        $schema->create('sistemas', function (Blueprint $table): void {
+            $table->uuid('id')->primary();
+            $table->string('codigo')->unique();
+        });
+        $schema->create('rol_sistema', function (Blueprint $table): void {
+            $table->uuid('rol_id');
+            $table->uuid('sistema_id');
+            $table->primary(['rol_id', 'sistema_id']);
+        });
         foreach (['carritos_venta', 'usuarios_sistema'] as $tabla) {
             Schema::connection('usuarios')->create($tabla, function (Blueprint $table): void {
                 $table->uuid('id')->primary();

@@ -80,6 +80,7 @@ class InsumosEnfermeriaController extends Controller
             ->selectRaw('l.item_id, COALESCE(MIN(CASE WHEN l.vencimiento >= ? THEN l.vencimiento END), MIN(l.vencimiento)) as fecha_vencimiento', [now()->toDateString()])->groupBy('l.item_id');
 
         return response()->json([
+            'puedeRegistrarInventario' => $this->esEnfermeraAdministradora($request),
             'almacenes' => $almacenes,
             'catalogo' => $this->catalogo()->leftJoinSub($fechas, 'vigencia', 'vigencia.item_id', '=', 'i.id')->where('i.estado', 'ACTIVO')->where('p.estado', 'ACTIVO')->orderBy('i.nombre_comercial')
                 ->get(['i.id', 'i.nombre_comercial as nombre', 'i.clave as codigo', 'u.nombre as unidad', 'vigencia.fecha_vencimiento as fechaVencimiento']),
@@ -97,8 +98,45 @@ class InsumosEnfermeriaController extends Controller
                 SUM(CASE WHEN e.cantidad > 0 AND (l.vencimiento IS NULL OR l.vencimiento >= ?) THEN e.cantidad ELSE 0 END) as cantidad_vendible,
                 SUM(CASE WHEN e.cantidad > 0 AND l.vencimiento < ? THEN e.cantidad ELSE 0 END) as cantidad_vencida', [now()->toDateString(), now()->toDateString(), now()->toDateString()])->groupBy('l.item_id');
 
+        $ideales = $this->acceso->conexion()->table('clinico_inventario_ideal_servicios')
+            ->where('area', $datos['area'] ?? '')->select(['item_id', 'stock_ideal']);
+
         return response()->json(['data' => $this->catalogo()->joinSub($stock, 'stock', 'stock.item_id', '=', 'i.id')
-            ->orderBy('i.nombre_comercial')->get(['i.id', 'i.nombre_comercial as nombre', 'i.clave as codigo', 'u.nombre as unidad', 'i.estado', 'p.estado as estado_producto', 'stock.cantidad', 'stock.fecha_vencimiento as fechaVencimiento', 'stock.cantidad_vendible as cantidadVendible', 'stock.cantidad_vencida as cantidadVencida'])]);
+            ->leftJoinSub($ideales, 'ideal', 'ideal.item_id', '=', 'i.id')
+            ->orderBy('i.nombre_comercial')->get(['i.id', 'i.nombre_comercial as nombre', 'i.clave as codigo', 'u.nombre as unidad', 'i.estado', 'p.estado as estado_producto', 'stock.cantidad', 'stock.fecha_vencimiento as fechaVencimiento', 'stock.cantidad_vendible as cantidadVendible', 'stock.cantidad_vencida as cantidadVencida', 'ideal.stock_ideal as stockIdeal'])]);
+    }
+
+    private function esEnfermeraAdministradora(Request $request): bool
+    {
+        return $this->acceso->roles($request->user()->id)
+            ->where('r.codigo', 'ENFERMERA_ADMINISTRADORA')->exists();
+    }
+
+    public function inventarioIdeal(Request $request): JsonResponse
+    {
+        abort_unless($this->esEnfermeraAdministradora($request), 403, 'Solo la enfermera administradora puede registrar el inventario ideal.');
+        $datos = $request->validate(['area' => ['required', Rule::in(AlmacenesServicios::AREAS)]]);
+
+        return response()->json(['data' => $this->acceso->conexion()->table('clinico_inventario_ideal_servicios as ideal')
+            ->join('items_inventario as i', 'i.id', '=', 'ideal.item_id')
+            ->where('ideal.area', $datos['area'])->orderBy('i.nombre_comercial')
+            ->get(['ideal.item_id', 'ideal.stock_ideal', 'i.nombre_comercial as nombre'])]);
+    }
+
+    public function guardarInventarioIdeal(Request $request): JsonResponse
+    {
+        abort_unless($this->esEnfermeraAdministradora($request), 403, 'Solo la enfermera administradora puede registrar el inventario ideal.');
+        $datos = $request->validate([
+            'area' => ['required', Rule::in(AlmacenesServicios::AREAS)],
+            'item_id' => ['required', 'integer', 'min:1'],
+            'stock_ideal' => ['required', 'numeric', 'min:0.001', 'max:100000000', 'decimal:0,3'],
+        ]);
+        abort_unless($this->catalogo()->where('i.id', $datos['item_id'])->where('i.estado', 'ACTIVO')->where('p.estado', 'ACTIVO')->exists(), 422, 'Selecciona un insumo activo del catálogo.');
+        $this->acceso->conexion()->table('clinico_inventario_ideal_servicios')->upsert([
+            [...$datos, 'registrado_por' => $request->user()->id, 'created_at' => now(), 'updated_at' => now()],
+        ], ['area', 'item_id'], ['stock_ideal', 'registrado_por', 'updated_at']);
+
+        return response()->json(['message' => 'Listado y stock ideal registrados. Las existencias no se modificaron.']);
     }
 
     private function exigirFarmacia(Request $request): void
